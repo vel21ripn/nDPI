@@ -236,7 +236,8 @@ struct nf_ct_ext_ndpi {
 	uint8_t			l4_proto,	// 1
 				confidence,	// 1
 				del_confirm:1,
-				stalled:1;	// 1
+				stalled:1,
+				trace;	// 1
 
 } __attribute__((__aligned__(__SIZEOF_LONG__ * 2)));
 
@@ -246,6 +247,8 @@ struct nf_ct_new_ndpi {
 	struct nf_conntrack_zone zone;
 	struct net              *net;
 	struct nf_ct_ext_ndpi	*ct_ndpi;
+	struct nf_conn		*ct;
+	int                     deleted;
 };
 
 extern unsigned long ndpi_log_debug;
