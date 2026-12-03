@@ -692,6 +692,24 @@ static inline void ndpi_free_ct_proto(struct nf_ct_ext_ndpi *ct_ndpi) {
                 kfree(ptr);
 }
 
+// lost ip_ct_new?
+static struct nf_ct_new_ndpi *ndpi_restore_ct(struct nf_ct_ext_ndpi *ct_ndpi) {
+	// ct_ndpi must be locked!
+	spin_lock_bh(&flow_new_lock);
+	struct nf_ct_new_ndpi *ct_new = xchg(&ct_ndpi->ct_new,NULL);
+	if(ct_new) {
+		if(_DBG_TRACE_CT_NC)
+			pr_info("%s: remove from new %8p\n",__func__,ct_ndpi);
+		if(!list_deleted(&ct_new->list)) {
+			list_del(&ct_new->list);
+			COUNTER_D(ndpi_p_c_newflow);
+		} else pr_info("%s: BUG! new list_deleted %8p\n",__func__,ct_ndpi);
+		ct_new->ct_ndpi = NULL;
+	}
+	spin_unlock_bh(&flow_new_lock);
+	return ct_new;
+}
+
 static const char *rm_flag2str[]= { "NORM", "FORCE", "NONCT", "EVENT", "UNKNOWN" };
 
 static const char *rm_flag2a(int flags) {
@@ -720,19 +738,25 @@ ct_ndpi_free_flow (struct ndpi_net *n,
 	if(ct_new) {
 		int match = ct_new->ct_ndpi == ct_ndpi ? 1:0;
 		match += ct_new->ct == ct ? 1:0;
-		if(flags == FLOW_FREE_EVENT) {
+		if(flags == FLOW_FREE_EVENT || flags == FLOW_FREE_NONCT) {
+		    if(flags == FLOW_FREE_EVENT) {
 			pr_info("%s: BUG! ct_new %8p %s %s %s %s\n",__func__,ct_ndpi,
 					rm_flag2a(flags),
 					ct_new->ct_ndpi != ct_ndpi ? "not_match":"match",
 					ct_new->ct != ct ? "not_match":"match",
 					list_deleted(&ct_new->list) ? "unlist":"list");
-			if(match == 2) {
+		    }
+		    if(match == 2) {
 				ct_ndpi->del_confirm = 1;
 	    			ndpi_free_ct_flow(ct_ndpi);
 				ndpi_free_ct_proto(ct_ndpi);
 				WRITE_ONCE(ct_ndpi->ct_new,NULL);
 				WRITE_ONCE(ct_new->ct_ndpi,NULL);
-			}
+				if(flags == FLOW_FREE_NONCT) {
+					list_del(&ct_new->list);
+					COUNTER_D(ndpi_p_c_newflow);
+				}
+		    }
 		}
 		if(ct_new->deleted)
 			pr_info("%s: BUG! ct_new->deleted %8p\n",__func__,ct_ndpi);
@@ -741,6 +765,10 @@ ct_ndpi_free_flow (struct ndpi_net *n,
 
 		spin_unlock_bh(&flow_new_lock);
 		spin_unlock_bh(&ct_ndpi->lock);
+		if(flags == FLOW_FREE_NONCT && match == 2) {
+			kmem_cache_free (ct_info_new, ct_new);
+			kmem_cache_free (ct_info_cache, ct_ndpi);
+		}
 		return;
 	}
 	spin_unlock_bh(&flow_new_lock);
@@ -1565,9 +1593,17 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 				tm.tv_sec);
 
 	if(!ct_create && new_packet && ct_ndpi->ct_new) {
-		pr_info("%s: not confirmed %8p %s pkt %d,%d\n",__func__,ct_ndpi,ct_ndpi->stalled ? "stalled":"",
-			(int)ct_ndpi->flinfo.p[0],(int)ct_ndpi->flinfo.p[1]);
-		ct_ndpi->trace=1;
+		int ct_conf = nf_ct_is_confirmed(ct);
+		if(!ct_ndpi->trace)
+		    pr_info("%s: not confirmed %8p %s pkt %d,%d %s\n",__func__,ct_ndpi,ct_ndpi->stalled ? "stalled":"",
+			(int)ct_ndpi->flinfo.p[0],(int)ct_ndpi->flinfo.p[1],
+			ct_conf ? "CT_CONF":"");
+		if(ct_conf) {
+			struct nf_ct_new_ndpi *ct_new =	ndpi_restore_ct(ct_ndpi);
+			if(ct_new) kmem_cache_free (ct_info_new, ct_new);
+		} else {
+			ct_ndpi->trace=1;
+		}
 	}
 
 	if(test_for_delete(ct_ndpi)) {
@@ -2513,12 +2549,20 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 			spin_lock_bh(&ct_ndpi->lock);
 			if(!READ_ONCE(ct_new->deleted)) { // not delete by ct_ndpi_free_flow()
 			    if(ht) {
-				del = 0;
 				if(!ct_ndpi->stalled) {
 					struct nf_conn *ct = nf_ct_tuplehash_to_ctrack(ht);
 					pr_info("%s: WW existing ct %8p %s\n",__func__,ct_ndpi,
 							ct == ct_new->ct ? "origin":"not match");
+					if(ct == ct_new->ct) {
+						ndpi_restore_ct(ct_ndpi);
+						spin_unlock_bh(&ct_ndpi->lock);
+						kmem_cache_free (ct_info_new, ct_new);
+
+	    					spin_lock_bh(&flow_new_lock);
+						continue;
+					}
 				}
+				del = 0;
 				ct_ndpi->stalled = 1;
 			    } else {
 				if(ct_ndpi->stalled) {
@@ -2602,7 +2646,7 @@ int ndpi_delete_acct(struct ndpi_net *n,int all) {
 		    long_list_next(&n->flow_dump);
 		    continue;
 		}
-		if(_DBG_TRACE_FLOW || all == 3) print_ct_ndpi(ct_ndpi);
+		if(_DBG_TRACE_FLOW) print_ct_ndpi(ct_ndpi);
 
 		if(READ_ONCE(ct_ndpi->ct_new))
 			pr_info("%s: BUG! not confirm %8p\n",__func__,ct_ndpi);
@@ -2717,6 +2761,7 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	int p,del,r;
 	ssize_t sl=0;
 	loff_t st_pos;
+	struct a_list *llc = NULL;
 
 	if(!ndpi_enable_flow) return -EINVAL;
 
@@ -2733,10 +2778,12 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 
 	if(*ppos == 0) {
 		long_list_start(&n->flow_dump);
+		if(0 && get_acc_mode(n) == ACC_READ_MONITOR) long_list_dump(&n->flow_dump);
 
 		if(flow_read_debug)
-		  pr_info("%s:%s Start dump: CT total %d deleted %d\n",
-			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem));
+		  pr_info("%s:%s Start dump: CT total %d deleted %d, %d blocks\n",
+			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem),
+			n->flow_dump.allocated);
 
 		sl = n->acc_read_mode >= ACC_READ_BIN ?
 			ndpi_dump_start_rec(n->str_buf,NF_STR_LBUF,n->acc_open_time):
@@ -2774,8 +2821,14 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
         ktime_get_coarse_real_ts64(&tm);
 #endif
 	tm.tv_sec -= 2;
-
-	while(!n->acc_end && (ct_ndpi = long_list_current(&n->flow_dump)) != NULL) {
+	llc = NULL;
+	while(!n->acc_end) {
+		if(llc != n->flow_dump.curr) {
+			long_list_current_may_merge(&n->flow_dump);
+			llc = n->flow_dump.curr;
+		}
+		ct_ndpi = long_list_current(&n->flow_dump);
+		if(!ct_ndpi) break;
 
 		n->cnt_view++;
 
@@ -2845,9 +2898,9 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	if(!ct_ndpi ) {
 		n->acc_end = 1;
 		if(flow_read_debug)
-		  pr_info("%s:%s End   dump: CT total %d deleted %d; view %ld dumped %ld removed %ld\n",
+		  pr_info("%s:%s End   dump: CT total %d deleted %d; view %ld dumped %ld removed %ld, %d blocks\n",
 			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem),
-			n->cnt_view, n->cnt_out, n->cnt_del);
+			n->cnt_view, n->cnt_out, n->cnt_del, n->flow_dump.allocated);
 	} else {
 		if(p < 0) pr_info("%s:%s pos %7lld ERROR %d\n",
 				__func__, n->ns_name, st_pos, p);
@@ -3469,6 +3522,8 @@ static char *event_name(unsigned int events,char *buf, size_t len) {
 	return buf;
 }
 
+//static volatile long unsigned int _drop_event_cnt = 10;
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
 static int
 ndpi_conntrack_event(unsigned int events, const struct nf_ct_event *item) {
@@ -3519,10 +3574,22 @@ ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
 
 	if(event_new && ct_ndpi) {
 		int x_del = 0;
+		struct nf_ct_new_ndpi *ct_new;
+//		if(atomic_dec_return((atomic_t *)&_drop_event_cnt) == 0) {
+//			pr_info("%s: WW drop event new %8p\n",__func__,ct_ndpi);
+//			return 0;
+//		}
 		spin_lock_bh(&ct_ndpi->lock);
 		if(ct_ndpi->stalled) // debug
 			pr_info("%s: confirm stalled ct %8p\n",__func__,ct_ndpi);
 
+		ct_new = ndpi_restore_ct(ct_ndpi);
+		if(!ct_new) {
+			COUNTER(ndpi_p_c_reord);
+			x_del = ct_ndpi->del_confirm;
+			pr_info("%s: BUG! new after deleted %8p %s\n",__func__,ct_ndpi,x_del ? "(deleted)":"");
+		}
+#if 0
 		spin_lock_bh(&flow_new_lock);
 		struct nf_ct_new_ndpi *ct_new = xchg(&ct_ndpi->ct_new,NULL);
 		if(ct_new) {
@@ -3539,6 +3606,7 @@ ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
 			pr_info("%s: BUG! new after deleted %8p %s\n",__func__,ct_ndpi,x_del ? "(deleted)":"");
 		}
 		spin_unlock_bh(&flow_new_lock);
+#endif
 		spin_unlock_bh(&ct_ndpi->lock);
 		if(x_del)
 			kmem_cache_free (ct_info_cache, ct_ndpi);

@@ -20,7 +20,7 @@ struct a_list {
 #ifdef A_LIST_DBG
 	int id;
 #endif
-	void *data[A_LIST_SIZE+1];
+	void *data[A_LIST_SIZE+1]; // NULL element after list
 };
 
 struct long_list *long_list_init(struct long_list *t);
@@ -32,7 +32,10 @@ void long_list_free(struct long_list *ll);
 void long_list_start(struct long_list *ll);
 void long_list_reset(struct long_list *ll);
 void long_list_dump(struct long_list *ll);
-int _long_list_chead(struct long_list *ll); // nonlock
-int long_list_chead(struct long_list *ll);
-void _long_list_merge(struct long_list *ll,struct a_list *); // nonlock
+int  _long_list_chead(struct long_list *ll); // nonlock
+int  long_list_chead(struct long_list *ll);
+int  _long_list_merge(struct long_list *ll,struct a_list *to, struct a_list *from); // nonlock
+void _long_list_current_may_merge(struct long_list *ll); // nonlock
+void long_list_current_may_merge(struct long_list *ll);
+
 #endif

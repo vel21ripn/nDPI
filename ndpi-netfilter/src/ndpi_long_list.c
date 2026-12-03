@@ -17,7 +17,20 @@ static struct a_list * _long_list_next(struct long_list *ll);
 
 
 static inline int _long_list_space(struct a_list *t) {
-	return A_LIST_SIZE - t->counter;
+	int ret = A_LIST_SIZE - t->counter;
+	if(t->counter > A_LIST_SIZE || ret > A_LIST_SIZE) {
+		pr_info("%s: BUG! "
+#ifdef A_LIST_DBG
+				"id:%d "
+#endif
+				"counter %d A_LIST_SIZE %d space %d\n",__func__,
+#ifdef A_LIST_DBG
+				t->id,
+#endif
+				t->counter,A_LIST_SIZE,ret);
+		return 0;
+	}
+	return ret;
 }
 
 static inline void _long_list_reset(struct long_list *ll) {
@@ -251,7 +264,13 @@ void long_list_dump(struct long_list *ll) {
 	spin_lock_bh(&ll->lock);
 	t = list_first_entry_or_null(&ll->list,struct a_list, list);
 	while(t) {
-		l += snprintf(&buf[l],sizeof(buf)-1-l,"[%d/%%%2d]",i,t->counter*100/A_LIST_SIZE);
+		l += snprintf(&buf[l],sizeof(buf)-1-l,"[%d/%3d]",
+#ifdef A_LIST_DBG
+				t->id,
+#else
+				i,
+#endif
+				t->counter); // *100/A_LIST_SIZE);
 		if(l > 80) {
 			pr_info("%s: %s\n",__func__,buf);
 			l = 0;
@@ -281,47 +300,81 @@ int long_list_chead(struct long_list *ll) {
 	return ret;
 }
 
-void _long_list_merge(struct long_list *ll, struct a_list *t) {
-	struct a_list *n;
-	int i,i2,j,nhead,nc;
+int _long_list_merge(struct long_list *ll, struct a_list *to,struct a_list *from) {
+	int i_to,i_from,j,nhead,e_count;
 
-	if(list_is_first(&t->list,&ll->list)) return;
+	if(_long_list_space(to) <= from->counter) return -1;
+
+	if(from->head + from->counter > A_LIST_SIZE) {
+		pr_info("%s: BUG! pre counter > list_size %u\n",__func__,(unsigned int)from->head + from->counter);
+		return -1;
+	}
+
+	e_count = from->counter;
+	nhead = to->head - e_count;
+	if(nhead < 0) {
+		pr_info("%s: BUG! new head %d, head %d count %d space %d\n",__func__,
+				nhead,to->head,e_count,_long_list_space(to));
+		return -1;
+	}
+	i_from = from->head;
+	for(i_to=nhead, i_from = from->head, j = to->head; i_to < j; i_to++,i_from++) {
+		void * e;
+		if(i_from >= A_LIST_SIZE) {
+			pr_info("%s: BUG! copy from > list_size %u\n",__func__,(unsigned int)i_from);
+			return -1;
+		}
+		if(i_to >= to->head) {
+			pr_info("%s: BUG! copy to counter %u\n",__func__,(unsigned int)i_to);
+			return -1;
+		}
+		e = from->data[i_from];
+		if(!e) {
+			pr_info("%s: BUG! NULL element\n",__func__);
+			return -1;
+		}
+		to->data[i_to] = e;
+	}
+
+	to->head = nhead;
+	from->head = i_from;
+	to->counter += e_count;
+	from->counter -= e_count;
+	if(from->counter) {
+		pr_info("%s: BUG! from->counter != 0 %u\n",__func__,(unsigned int)from->counter);
+		return -1;
+	}
+
+	list_del(&from->list);
+	ll->allocated--;
+	// pr_info("%s: merge success\n",__func__);
+	return 0;
+}
+
+void _long_list_current_may_merge(struct long_list *ll) {
+	struct a_list *t,*n;
 
 	while(1) {
+		t = ll->curr;
+		if(!t) return;
+		if(ll->index != t->head) return;
+		if(t->counter > A_LIST_SIZE/3) return;
 		if(list_is_last(&t->list,&ll->list)) return;
+		if(list_is_first(&t->list,&ll->list)) return;
 		n = list_next_entry(t, list);
-		if(_long_list_space(t) <= n->counter) return;
-		nc = n->counter;
-		nhead = t->head - nc;
-		if(nhead < 0) {
-			pr_info("%s: BUG new head %d\n",__func__,nhead);
-			return;
-		}
-		for(i=nhead, i2 = n->head, j = t->head; i < j; i++,i2++) {
-			void * e = n->data[i2];
-			if(n->head >= A_LIST_SIZE) {
-				pr_info("%s: BUG! counter\n",__func__);
-				return;
-			}
-			if(e) {
-				t->data[i] = e;
-			} else {
-				pr_info("%s: BUG! NULL element\n",__func__);
-				return;
-			}
-		}
-		t->head = nhead;
-		n->head = i2;
-		t->counter += nc;
-		n->counter -= nc;
-		if(!n->counter) {
-			list_del(&n->list);
-			ll->allocated--;
-			pr_info("%s: merge success\n",__func__);
-		} else {
-			pr_info("%s: BUG! n->counter != 0\n",__func__);
-			return;
-		}
+		if(list_is_last(&n->list,&ll->list)) return;
+
+		if(_long_list_space(n) <= t->counter) return;
+		if(_long_list_merge(ll,n,t)) return;
+		ll->curr = n;
+		ll->index = n->head;
 	}
 }
+
+void long_list_current_may_merge(struct long_list *ll) {
+	spin_lock_bh(&ll->lock);
+	_long_list_current_may_merge(ll);
+	spin_unlock_bh(&ll->lock);
+}
+
 
