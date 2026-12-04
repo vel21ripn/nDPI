@@ -305,45 +305,26 @@ int _long_list_merge(struct long_list *ll, struct a_list *to,struct a_list *from
 
 	if(_long_list_space(to) <= from->counter) return -1;
 
-	if(from->head + from->counter > A_LIST_SIZE) {
-		pr_info("%s: BUG! pre counter > list_size %u\n",__func__,(unsigned int)from->head + from->counter);
+	if(from->head + from->counter > A_LIST_SIZE) 
 		return -1;
-	}
 
 	e_count = from->counter;
 	nhead = to->head - e_count;
-	if(nhead < 0) {
-		pr_info("%s: BUG! new head %d, head %d count %d space %d\n",__func__,
-				nhead,to->head,e_count,_long_list_space(to));
+	if(nhead < 0) 
 		return -1;
-	}
 	i_from = from->head;
 	for(i_to=nhead, i_from = from->head, j = to->head; i_to < j; i_to++,i_from++) {
 		void * e;
-		if(i_from >= A_LIST_SIZE) {
-			pr_info("%s: BUG! copy from > list_size %u\n",__func__,(unsigned int)i_from);
-			return -1;
-		}
-		if(i_to >= to->head) {
-			pr_info("%s: BUG! copy to counter %u\n",__func__,(unsigned int)i_to);
-			return -1;
-		}
+		if(i_from >= A_LIST_SIZE) return -1;
+		if(i_to >= to->head) return -1;
 		e = from->data[i_from];
-		if(!e) {
-			pr_info("%s: BUG! NULL element\n",__func__);
-			return -1;
-		}
+		if(!e) return -1;
 		to->data[i_to] = e;
 	}
-
 	to->head = nhead;
 	from->head = i_from;
 	to->counter += e_count;
 	from->counter -= e_count;
-	if(from->counter) {
-		pr_info("%s: BUG! from->counter != 0 %u\n",__func__,(unsigned int)from->counter);
-		return -1;
-	}
 
 	list_del(&from->list);
 	ll->allocated--;

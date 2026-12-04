@@ -692,8 +692,7 @@ static inline void ndpi_free_ct_proto(struct nf_ct_ext_ndpi *ct_ndpi) {
                 kfree(ptr);
 }
 
-// lost ip_ct_new?
-static struct nf_ct_new_ndpi *ndpi_restore_ct(struct nf_ct_ext_ndpi *ct_ndpi) {
+static struct nf_ct_new_ndpi *ndpi_confirm_ct(struct nf_ct_ext_ndpi *ct_ndpi) {
 	// ct_ndpi must be locked!
 	spin_lock_bh(&flow_new_lock);
 	struct nf_ct_new_ndpi *ct_new = xchg(&ct_ndpi->ct_new,NULL);
@@ -1593,15 +1592,22 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 				tm.tv_sec);
 
 	if(!ct_create && new_packet && ct_ndpi->ct_new) {
-		int ct_conf = nf_ct_is_confirmed(ct);
-		if(!ct_ndpi->trace)
-		    pr_info("%s: not confirmed %8p %s pkt %d,%d %s\n",__func__,ct_ndpi,ct_ndpi->stalled ? "stalled":"",
-			(int)ct_ndpi->flinfo.p[0],(int)ct_ndpi->flinfo.p[1],
-			ct_conf ? "CT_CONF":"");
-		if(ct_conf) {
-			struct nf_ct_new_ndpi *ct_new =	ndpi_restore_ct(ct_ndpi);
-			if(ct_new) kmem_cache_free (ct_info_new, ct_new);
+		if(nf_ct_is_confirmed(ct)) {
+			spin_lock_bh(&flow_new_lock);
+			struct nf_ct_new_ndpi *ct_new = xchg(&ct_ndpi->ct_new,NULL);
+			if(ct_new) {
+				if(_DBG_TRACE_CT_NC)
+					pr_info("%s: remove from new %8p\n",__func__,ct_ndpi);
+				if(ct_new->ct_ndpi != ct_ndpi)
+					pr_info("%s: BUG! ct_new !~ ct_ndpi %8p\n",__func__,ct_ndpi);
+				ct_new->ct_ndpi = NULL;
+			}
+			spin_unlock_bh(&flow_new_lock);
 		} else {
+			if(!ct_ndpi->trace)
+			    pr_info("%s: not confirmed %8p %s pkt %d,%d\n",__func__,
+					ct_ndpi,ct_ndpi->stalled ? "stalled":"",
+					(int)ct_ndpi->flinfo.p[0],(int)ct_ndpi->flinfo.p[1]);
 			ct_ndpi->trace=1;
 		}
 	}
@@ -2501,12 +2507,15 @@ static int ninfo_proc_close(struct inode *inode, struct file *file)
         return 0;
 }
 
+/*
+ * return non zero if c_locked > 0 || list not empty
+ */
 int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 	struct nf_ct_new_ndpi *ct_new,*next;
 	struct nf_ct_ext_ndpi *ct_ndpi;
 	struct timespec64 tm;
 	
-	int i1 = 0, i2 = 0, i3 = 0, del = 0;
+	int c_locked = 0, c_del = 0, c_total = 0, del = 0, c_nf = 0;
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,18,0)
         ktime_get_real_ts64(&tm);
@@ -2522,8 +2531,8 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 			ct_new = next ) {
 	    next = list_is_last(&ct_new->list,&n->flow_new) ? NULL : list_next_entry(ct_new,list);
 	    ct_ndpi = READ_ONCE(ct_new->ct_ndpi);
-	    if(!ct_ndpi) {
-		i2++;
+	    if(!ct_ndpi) { // ct_ndpi_free_flow(FLOW_FREE_EVENT)
+		c_del++;
 		list_del(&ct_new->list);
 		COUNTER_D(ndpi_p_c_newflow);
 		kmem_cache_free (ct_info_new, ct_new);
@@ -2531,7 +2540,7 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 	    }
 	    spin_unlock_bh(&flow_new_lock);
 
-	    i3++;
+	    c_total++;
 	    if(spin_trylock_bh(&ct_ndpi->lock)) {
 		del = force || READ_ONCE(ct_new->deleted) || ct_ndpi->flinfo.time_start < tm.tv_sec;
 		if(_DBG_TRACE_CT_NC || ct_ndpi->trace || READ_ONCE(ct_new->deleted)>1 ) {
@@ -2551,19 +2560,18 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 			    if(ht) {
 				if(!ct_ndpi->stalled) {
 					struct nf_conn *ct = nf_ct_tuplehash_to_ctrack(ht);
-					pr_info("%s: WW existing ct %8p %s\n",__func__,ct_ndpi,
-							ct == ct_new->ct ? "origin":"not match");
 					if(ct == ct_new->ct) {
-						ndpi_restore_ct(ct_ndpi);
+						ndpi_confirm_ct(ct_ndpi);
 						spin_unlock_bh(&ct_ndpi->lock);
 						kmem_cache_free (ct_info_new, ct_new);
 
 	    					spin_lock_bh(&flow_new_lock);
 						continue;
 					}
+					pr_info("%s: WW existing ct %8p not matched\n",__func__,ct_ndpi);
 				}
-				del = 0;
-				ct_ndpi->stalled = 1;
+				//del = 0;
+				// ct_ndpi->stalled = 1;
 			    } else {
 				if(ct_ndpi->stalled) {
 					ct_ndpi->stalled = 0;
@@ -2574,7 +2582,6 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 			    pr_info("%s: WW deleted by find_get ct %8p\n",__func__,ct_ndpi);
 		}
 		if(del) {
-			i2++;
 			ndpi_free_ct_proto(ct_ndpi);
 			ndpi_free_ct_flow(ct_ndpi);
 			WRITE_ONCE(ct_ndpi->ct_new, NULL);
@@ -2585,25 +2592,28 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 			if(_DBG_TRACE_CT_NC)
 				pr_info("%s: delete ct_ndpi %8p\n",__func__,ct_ndpi);
 
-			kmem_cache_free (ct_info_cache, ct_ndpi);
 	    		spin_lock_bh(&flow_new_lock);
 			list_del(&ct_new->list);
-
+	    		spin_unlock_bh(&flow_new_lock);
 			COUNTER_D(ndpi_p_c_newflow);
+
 			kmem_cache_free (ct_info_new, ct_new);
-			continue; // flow_new_lock is locked
+			kmem_cache_free (ct_info_cache, ct_ndpi);
+			c_del++;
 		}
 	    } else {
-		i1++;
+		c_locked++;
 	    }
 	    spin_lock_bh(&flow_new_lock);
 	}
 	spin_unlock_bh(&flow_new_lock);
-	if(flow_read_debug)
-	    if(((i1 && i1 < i3) || i2 || _DBG_TRACE_CT_NC) && ndpi_p_c_newflow)
+	c_nf = (int)READ_ONCE(ndpi_p_c_newflow);
+	if(flow_read_debug) {
+	    if(((c_locked && c_locked < c_total) || c_del || _DBG_TRACE_CT_NC) && c_nf)
 		pr_info("%s:%s lock %d del %d total %d/%d\n",
-			__func__,n->ns_name,i1, i2, i3, (int)READ_ONCE(ndpi_p_c_newflow));
-	return i1;
+			__func__,n->ns_name,c_locked, c_del, c_total, c_nf);
+	}
+	return c_locked || c_nf;
 }
 
 /*
@@ -3120,9 +3130,9 @@ static void __net_exit ndpi_net_exit(struct net *net)
 			(int)ndpi_p_c_newflow);
 	while(delete_unconfirmed_flows(n,1) > 0) {
 		counter++;
-		if(counter > 1)
+		if((counter % 20) == 1 )
 			pr_info("%s: attempt %d\n",__func__,counter);
-		msleep_interruptible(1);
+		msleep_interruptible(50);
 	}
 	if(ndpi_enable_flow) {
 		counter = 0;
@@ -3130,9 +3140,9 @@ static void __net_exit ndpi_net_exit(struct net *net)
 			nflow_proc_end(n);
 		while(ndpi_delete_acct(n,3) == -1) {
 			counter++;
-			if(counter > 1)
+			if((counter % 20) > 1)
 				pr_info("%s: attempt %d\n",__func__,counter);
-			msleep_interruptible(1);
+			msleep_interruptible(50);
 		}
 	}
 
@@ -3575,6 +3585,7 @@ ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
 	if(event_new && ct_ndpi) {
 		int x_del = 0;
 		struct nf_ct_new_ndpi *ct_new;
+		// emulation "lost ipct_new"
 //		if(atomic_dec_return((atomic_t *)&_drop_event_cnt) == 0) {
 //			pr_info("%s: WW drop event new %8p\n",__func__,ct_ndpi);
 //			return 0;
@@ -3583,30 +3594,12 @@ ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
 		if(ct_ndpi->stalled) // debug
 			pr_info("%s: confirm stalled ct %8p\n",__func__,ct_ndpi);
 
-		ct_new = ndpi_restore_ct(ct_ndpi);
+		ct_new = ndpi_confirm_ct(ct_ndpi);
 		if(!ct_new) {
 			COUNTER(ndpi_p_c_reord);
 			x_del = ct_ndpi->del_confirm;
 			pr_info("%s: BUG! new after deleted %8p %s\n",__func__,ct_ndpi,x_del ? "(deleted)":"");
 		}
-#if 0
-		spin_lock_bh(&flow_new_lock);
-		struct nf_ct_new_ndpi *ct_new = xchg(&ct_ndpi->ct_new,NULL);
-		if(ct_new) {
-			if(_DBG_TRACE_CT_NC)
-				pr_info("%s: remove from new %8p\n",__func__,ct_ndpi);
-                        if(!list_deleted(&ct_new->list)) {
-                                list_del(&ct_new->list);
-                                COUNTER_D(ndpi_p_c_newflow);
-                        } else pr_info("%s: BUG! new list_deleted %8p\n",__func__,ct_ndpi);
-			ct_new->ct_ndpi = NULL;
-		} else {
-			COUNTER(ndpi_p_c_reord);
-			x_del = ct_ndpi->del_confirm;
-			pr_info("%s: BUG! new after deleted %8p %s\n",__func__,ct_ndpi,x_del ? "(deleted)":"");
-		}
-		spin_unlock_bh(&flow_new_lock);
-#endif
 		spin_unlock_bh(&ct_ndpi->lock);
 		if(x_del)
 			kmem_cache_free (ct_info_cache, ct_ndpi);
