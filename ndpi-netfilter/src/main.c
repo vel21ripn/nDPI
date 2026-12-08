@@ -2635,6 +2635,7 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	int p,del,r;
 	ssize_t sl=0;
 	loff_t st_pos;
+	struct a_list *llc = NULL;
 
 	if(!ndpi_enable_flow) return -EINVAL;
 
@@ -2652,10 +2653,12 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	if(*ppos == 0) {
 		delete_unconfirmed_flows(n,0);
 		long_list_start(&n->flow_dump);
+		if(0 && get_acc_mode(n) == ACC_READ_MONITOR) long_list_dump(&n->flow_dump);
 
 		if(flow_read_debug)
-		  pr_info("%s:%s Start dump: CT total %d deleted %d\n",
-			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem));
+		  pr_info("%s:%s Start dump: CT total %d deleted %d, %d blocks\n",
+			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem),
+			n->flow_dump.allocated);
 
 		sl = n->acc_read_mode >= ACC_READ_BIN ?
 			ndpi_dump_start_rec(n->str_buf,NF_STR_LBUF,n->acc_open_time):
@@ -2693,8 +2696,14 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
         ktime_get_coarse_real_ts64(&tm);
 #endif
 	tm.tv_sec -= 2;
-
-	while(!n->acc_end && (ct_ndpi = long_list_current(&n->flow_dump)) != NULL) {
+	llc = NULL;
+	while(!n->acc_end) {
+		if(llc != n->flow_dump.curr) {
+			long_list_current_may_merge(&n->flow_dump);
+			llc = n->flow_dump.curr;
+		}
+		ct_ndpi = long_list_current(&n->flow_dump);
+		if(!ct_ndpi) break;
 
 		n->cnt_view++;
 
@@ -2767,9 +2776,9 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	if(!ct_ndpi ) {
 		n->acc_end = 1;
 		if(flow_read_debug)
-		  pr_info("%s:%s End   dump: CT total %d deleted %d; view %ld dumped %ld removed %ld\n",
+		  pr_info("%s:%s End   dump: CT total %d deleted %d; view %ld dumped %ld removed %ld, %d blocks\n",
 			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem),
-			n->cnt_view, n->cnt_out, n->cnt_del);
+			n->cnt_view, n->cnt_out, n->cnt_del, n->flow_dump.allocated);
 	} else {
 		if(p < 0) pr_info("%s:%s pos %7lld ERROR %d\n",
 				__func__, n->ns_name, st_pos, p);
