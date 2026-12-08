@@ -102,6 +102,7 @@ struct ndpi_net {
 	struct write_proc_cmd *w_buff[W_BUF_LAST];
 
 	struct list_head        flow_new;	// for created flows
+	struct list_head        for_del;	// unconfirmed for delete
 	struct long_list        flow_dump;	// for flows with info
 
 	ndpi_str_hash		*ndpi_hash;     // current hash for read/write
@@ -223,6 +224,7 @@ struct nf_ct_ext_ndpi {
 	struct nf_conntrack_tuple tuple;	// 
 	struct nf_conntrack_zone zone;		//
 	struct net              *net;
+	struct nf_conn		*ct;
 
 	uint64_t		risk;		//   8 risk bitmap
 	struct ndpi_flow_struct	*flow;		// 4/8
@@ -239,7 +241,8 @@ struct nf_ct_ext_ndpi {
 				tlsfp;		// 2
 	uint8_t			l4_proto,	// 1
 				confidence,	// 1
-				confirm:1,del_confirm:1,
+				check_ct,	// 1
+				confirm:1,del_confirm:1,trace:1,
 				stalled:1;	// 1
 
 } __attribute__((__aligned__(__SIZEOF_LONG__ * 2)));
