@@ -262,21 +262,21 @@ ssize_t ndpi_dump_acct_info_bin(struct ndpi_net *n,int v6,
 	opt_host_str = &d->d.v4.host_opt_str[0];
 	if(!v6) {
 		struct flow_data_v4_hdr *a = &d->d.v4.h;
-		a->ip_s = i->ip_s.ip;
-		a->ip_d = i->ip_d.ip;
+		a->ip_s = i->tuple_ip_s.ip;
+		a->ip_d = i->tuple_ip_d.ip;
 		a->ip_snat = i->ip_snat;
 		a->ip_dnat = i->ip_dnat;
-		a->sport = i->sport;
-		a->dport = i->dport;
+		a->sport = i->tuple_sport;
+		a->dport = i->tuple_dport;
 		a->sport_nat = i->sport_nat;
 		a->dport_nat = i->dport_nat;
 		c->nat_flags = ct->flags >> f_snat; // f_snat,f_dnat,f_userid
 	} else {
 		struct flow_data_v6_hdr *a = &d->d.v6.h;
-		memcpy(a->ip_s,(char *)&i->ip_s,16);
-		memcpy(a->ip_d,(char *)&i->ip_d,16);
-		a->sport = i->sport;
-		a->dport = i->dport;
+		memcpy(a->ip_s,(char *)&i->tuple_ip_s,16);
+		memcpy(a->ip_d,(char *)&i->tuple_ip_d,16);
+		a->sport = i->tuple_sport;
+		a->dport = i->tuple_dport;
 		opt_host_str = &d->d.v6.host_opt_str[0];
 	}
 	if(o_len + h_len) {
@@ -318,15 +318,15 @@ ssize_t ndpi_dump_acct_info(struct ndpi_net *n,
 		is_ipv6 ? '6':'4', ct->l4_proto);
 	if(is_ipv6) {
 	    l += snprintf(&buf[l],buflen-l,"%pI6c %d %pI6c %d",
-		&ct->flinfo.ip_s, htons(ct->flinfo.sport),
-		&ct->flinfo.ip_d, htons(ct->flinfo.dport));
+		&ct->flinfo.tuple_ip_s, htons(ct->flinfo.tuple_sport),
+		&ct->flinfo.tuple_ip_d, htons(ct->flinfo.tuple_dport));
 	} else {
 	    l += snprintf(&buf[l],buflen-l,"%pI4n %d %pI4n %d",
-		&ct->flinfo.ip_s, htons(ct->flinfo.sport),
+		&ct->flinfo.tuple_ip_s, htons(ct->flinfo.tuple_sport),
 		test_dnat(ct) ? (char*)&ct->flinfo.ip_dnat : 
-				(char*)&ct->flinfo.ip_d,
+				(char*)&ct->flinfo.tuple_ip_d,
 		test_dnat(ct) ? htons(ct->flinfo.dport_nat):
-				htons(ct->flinfo.dport) );
+				htons(ct->flinfo.tuple_dport) );
 	}
 	if((n->acc_read_mode & 0x3) != 2) {
 	   l += snprintf(&buf[l],buflen-l," %llu %llu %u %u",
@@ -357,7 +357,7 @@ ssize_t ndpi_dump_acct_info(struct ndpi_net *n,
 	    }
 	    if(test_dnat(ct)) {
 		l += snprintf(&buf[l],buflen-l," DN=%pI4n,%d",
-				&ct->flinfo.ip_d,htons(ct->flinfo.dport));
+				&ct->flinfo.tuple_ip_d,htons(ct->flinfo.tuple_dport));
 	    }
 #ifdef USE_HACK_USERID
 	    if(test_userid(ct)) {

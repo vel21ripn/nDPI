@@ -588,7 +588,7 @@ static void ndpi_init_ct_struct(struct ndpi_net *n,
 		uint8_t l4_proto, struct nf_conn * ct, enum ip_conntrack_info ctinfo,
 		int is_ipv6, uint32_t s_time) {
 
-	size_t addr_size = is_ipv6 ? 16:4;
+	//size_t addr_size = is_ipv6 ? 16:4;
 	const struct nf_conntrack_tuple *tuple;
 
 	spin_lock_init(&ct_ndpi->lock);
@@ -604,24 +604,25 @@ static void ndpi_init_ct_struct(struct ndpi_net *n,
 			ct_info(ct,ct_buf,sizeof(ct_buf),IP_CT_DIR_ORIGINAL));
 	}
 	tuple = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
-	memcpy(&ct_ndpi->flinfo.ip_s, &tuple->src.u3,addr_size);
-	memcpy(&ct_ndpi->flinfo.ip_d, &tuple->dst.u3,addr_size);
-	if(l4_proto == IPPROTO_TCP || l4_proto == IPPROTO_UDP ||
-	   l4_proto == IPPROTO_UDPLITE || l4_proto == IPPROTO_SCTP) {
-		ct_ndpi->flinfo.sport = tuple->src.u.tcp.port;
-		ct_ndpi->flinfo.dport = tuple->dst.u.tcp.port;
-	}
-	if(l4_proto == IPPROTO_ICMP && (
-		tuple->dst.u.icmp.type == ICMP_ECHO ||
-		tuple->dst.u.icmp.type == ICMP_ECHOREPLY)) {
-		ct_ndpi->flinfo.sport = (tuple->dst.u.icmp.type << 8) | tuple->dst.u.icmp.code;
-		ct_ndpi->flinfo.dport = tuple->src.u.icmp.id;
-	}
+	memcpy(&ct_ndpi->flinfo.tuple, tuple, sizeof(ct_ndpi->flinfo.tuple));
+//	memcpy(&ct_ndpi->flinfo.ip_s, &tuple->src.u3,addr_size);
+//	memcpy(&ct_ndpi->flinfo.ip_d, &tuple->dst.u3,addr_size);
+//	if(l4_proto == IPPROTO_TCP || l4_proto == IPPROTO_UDP ||
+//	   l4_proto == IPPROTO_UDPLITE || l4_proto == IPPROTO_SCTP) {
+//		ct_ndpi->flinfo.sport = tuple->src.u.tcp.port;
+//		ct_ndpi->flinfo.dport = tuple->dst.u.tcp.port;
+//	}
+//	if(l4_proto == IPPROTO_ICMP && (
+//		tuple->dst.u.icmp.type == ICMP_ECHO ||
+//		tuple->dst.u.icmp.type == ICMP_ECHOREPLY)) {
+//		ct_ndpi->flinfo.sport = (tuple->dst.u.icmp.type << 8) | tuple->dst.u.icmp.code;
+//		ct_ndpi->flinfo.dport = tuple->src.u.icmp.id;
+//	}
 	ct_ndpi->ct = ct;
 	ct_ndpi->net = nf_ct_net(ct);
 	ct_ndpi->zone = *nf_ct_zone(ct);
 	tuple = nf_ct_tuple(ct, CTINFO2DIR(ctinfo));
-	memcpy(&ct_ndpi->tuple, tuple, sizeof(ct_ndpi->tuple));
+	memcpy(&ct_ndpi->flinfo.tuple, tuple, sizeof(ct_ndpi->flinfo.tuple));
 
 	ct_ndpi->flinfo.time_start = s_time;
 }
@@ -631,26 +632,28 @@ static void ndpi_nat_detect(struct nf_ct_ext_ndpi *ct_ndpi, struct nf_conn * ct)
 	size_t addr_size = test_ipv6(ct_ndpi) ? 16:4;
 	const uint8_t l4_proto = ct_ndpi->l4_proto;
 	int ns_ip,nd_ip,ns_port=0,nd_port=0;
-	const struct nf_conntrack_tuple *tuple;
+	const struct nf_conntrack_tuple *tuple_o,*tuple_r;
 
-	tuple = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
-	ns_ip = memcmp(&ct_ndpi->flinfo.ip_d, &tuple->src.u3,addr_size);
-	nd_ip = memcmp(&ct_ndpi->flinfo.ip_s, &tuple->dst.u3,addr_size);
+	tuple_o = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+	tuple_r = nf_ct_tuple(ct, IP_CT_DIR_REPLY);
+
+	ns_ip = memcmp(&tuple_o->dst.u3, &tuple_r->src.u3,addr_size);
+	nd_ip = memcmp(&tuple_o->src.u3, &tuple_r->dst.u3,addr_size);
 	if(l4_proto == IPPROTO_TCP || l4_proto == IPPROTO_UDP ||
 	   l4_proto == IPPROTO_UDPLITE) {
-		ns_port = ct_ndpi->flinfo.dport != tuple->src.u.tcp.port;
-		nd_port = ct_ndpi->flinfo.sport != tuple->dst.u.tcp.port;
+		ns_port = tuple_o->dst.u.tcp.port != tuple_r->src.u.tcp.port;
+		nd_port = tuple_o->src.u.tcp.port != tuple_r->dst.u.tcp.port;
 	}
 	if(!test_ipv6(ct_ndpi)) {
 	    if(ns_ip || ns_port) {
 		set_dnat(ct_ndpi);
-		memcpy(&ct_ndpi->flinfo.ip_dnat, &tuple->src.u3,addr_size);
-		ct_ndpi->flinfo.dport_nat = tuple->src.u.tcp.port;
+		memcpy(&ct_ndpi->flinfo.ip_dnat, &tuple_r->src.u3,addr_size);
+		ct_ndpi->flinfo.dport_nat = tuple_r->src.u.tcp.port;
 	    }
 	    if(nd_ip || nd_port) {
 		set_snat(ct_ndpi);
-		memcpy(&ct_ndpi->flinfo.ip_snat, &tuple->dst.u3,addr_size);
-		ct_ndpi->flinfo.sport_nat = tuple->dst.u.tcp.port;
+		memcpy(&ct_ndpi->flinfo.ip_snat, &tuple_r->dst.u3,addr_size);
+		ct_ndpi->flinfo.sport_nat = tuple_r->dst.u.tcp.port;
 	    }
 	}
 	if(_DBG_TRACE_NAT)
@@ -1130,7 +1133,7 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
 	  is_ndpi_proto(ct_ndpi,NDPI_PROTOCOL_QUIC))) return;
     {
 	char buf[512];
-	size_t l = 0;
+	size_t l = 0, ja4c = 0, ja5c = 0, tlsfp = 0, tlsv = 0;
 
        	if(_DBG_TRACE_TLS) 
 		pr_info("%s: TLS hello_processed %d, cert_processed %d, extra_packets %d\n",__func__,
@@ -1143,47 +1146,37 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
 		(flow->core.tls_quic.certificate_processed || !flow->core.extra_packets_func))
 		set_tlsdone(ct_ndpi);
 
-	if(!ct_ndpi->ja4c && flow->metadata.protos.tls_quic.ja4_client[0]) {
-	    ct_ndpi->ja4c = l+1;
+	if(flow->metadata.protos.tls_quic.ja4_client[0]) {
+	    ja4c = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%s",
 			  flow->metadata.protos.tls_quic.ja4_client);
 	    buf[l++] = 0;
 	}
-	if(!ct_ndpi->ja5c && flow->metadata.protos.tls_quic.tlsfp_client[0]) {
-	    ct_ndpi->ja5c = l+1;
+	if(flow->metadata.protos.tls_quic.tlsfp_client[0]) {
+	    ja5c = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%s",
 			  flow->metadata.protos.tls_quic.tlsfp_client);
 	    buf[l++] = 0;
 	}
-	if(!ct_ndpi->tlsfp && flow->metadata.protos.tls_quic.fingerprint_set) {
+	if(flow->metadata.protos.tls_quic.fingerprint_set) {
 	    uint32_t * sha1 = (uint32_t *)flow->metadata.protos.tls_quic.sha1_certificate_fingerprint;
-	    ct_ndpi->tlsfp = l+1;
+	    tlsfp = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%08X%08X%08X%08X%08X",
 			  htonl(sha1[0]),htonl(sha1[1]),htonl(sha1[2]),htonl(sha1[3]),htonl(sha1[4]));
 	    buf[l++] = 0;
 	}
-	if(!ct_ndpi->tlsv && flow->metadata.protos.tls_quic.ssl_version) {
+	if(flow->metadata.protos.tls_quic.ssl_version) {
 	    char buf_ver[18];
 	    u_int8_t known_tls = 0;
 	    char *r = ndpi_ssl_version2str(buf_ver, sizeof(buf_ver)-1,
 				    flow->metadata.protos.tls_quic.ssl_version, &known_tls);
 	    for(;*r;r++) if(*r == ' ') *r = '_';
-	    ct_ndpi->tlsv = l+1;
+	    tlsv = l+1;
+	    //pr_info("%s: tls %x %s\n",__func__,flow->metadata.protos.tls_quic.ssl_version,buf_ver);
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%s",buf_ver);
 	    buf[l++] = 0;
 	}
-
-        if(_DBG_TRACE_JA4)
- 	    pr_info("%s: TLS ja4c %s, ja5c %s, tlsfp %s, tlsv %s\n",
-		__func__,
-		ct_ndpi->ja4c  ? buf+ct_ndpi->ja4c-1 : "",
-		ct_ndpi->ja5c  ? buf+ct_ndpi->ja5c-1 : "",
-		ct_ndpi->tlsfp ? buf+ct_ndpi->tlsfp-1 : "",
-		ct_ndpi->tlsv  ? buf+ct_ndpi->tlsv-1  : "");
-       	if(_DBG_TRACE_TLS)
-		pr_info("%s: TLS %s\n",__func__,
-				test_tlsdone(ct_ndpi) ? "done":"in process");
-	if(l != 0) {
+	if(l && ( ja4c != ct_ndpi->ja4c || ja5c != ct_ndpi->ja5c || tlsfp != ct_ndpi->tlsfp || tlsv != ct_ndpi->tlsv)) {
 	    char *new_flow_opt;
 	    buf[l++] = 0;
 	    new_flow_opt = kmalloc( l, GFP_ATOMIC);
@@ -1192,9 +1185,23 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
 		    kfree(ct_ndpi->flow_opt);
 		ct_ndpi->flow_opt = new_flow_opt;
 	        memcpy(ct_ndpi->flow_opt,buf,l);
+		ct_ndpi->ja4c  = ja4c;
+		ct_ndpi->ja5c  = ja5c;
+		ct_ndpi->tlsfp = tlsfp;
+		ct_ndpi->tlsv  = tlsv;
 	    }
 	}
     }
+    if(_DBG_TRACE_JA4)
+ 	    pr_info("%s: TLS ja4c %d:%s, %d:ja5c %s, %d:tlsfp %s, %d:tlsv %s\n",
+		__func__,
+		ct_ndpi->ja4c,  ct_ndpi->ja4c  ? ct_ndpi->flow_opt+ct_ndpi->ja4c-1 : "",
+		ct_ndpi->ja5c,  ct_ndpi->ja5c  ? ct_ndpi->flow_opt+ct_ndpi->ja5c-1 : "",
+		ct_ndpi->tlsfp, ct_ndpi->tlsfp ? ct_ndpi->flow_opt+ct_ndpi->tlsfp-1 : "",
+		ct_ndpi->tlsv,  ct_ndpi->tlsv  ? ct_ndpi->flow_opt+ct_ndpi->tlsv-1  : "");
+    if(_DBG_TRACE_TLS)
+		pr_info("%s: TLS %s\n",__func__,
+				test_tlsdone(ct_ndpi) ? "done":"in process");
 }
 
 static bool ndpi_host_match( const struct xt_ndpi_mtinfo *info,
@@ -2490,7 +2497,7 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
 		 * slow call 
 		 * nf_conntrack_find_get may destroy CT
 		 */
-		ht = nf_conntrack_find_get(ct_ndpi->net,&ct_ndpi->zone,&ct_ndpi->tuple);
+		ht = nf_conntrack_find_get(ct_ndpi->net,&ct_ndpi->zone,&ct_ndpi->flinfo.tuple);
 
 		del = 1;
 		spin_lock_bh(&ct_ndpi->lock);
