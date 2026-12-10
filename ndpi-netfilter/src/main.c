@@ -242,9 +242,6 @@ _Static_assert(sizeof(struct ndpi_cb) == 12, "sizeof(struct ndpi_cb) != 12");
 
 DEFINE_SPINLOCK(flow_new_lock);
 
-// static struct nf_ct_ext_ndpi dummy_struct1;
-// static struct flow_info dummy_struct2;
-
 static inline struct ndpi_cb *skb_get_cproto(const struct sk_buff *skb)
 {
 	return (struct ndpi_cb *)&skb->cb[sizeof(skb->cb)-sizeof(struct ndpi_cb)];
@@ -1522,10 +1519,10 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 				tm.tv_sec);
 		if(!ct_create && !list_deleted(&ct_ndpi->list)) {
 			if(nf_ct_is_confirmed(ct)) {
-				if(ct != ct_ndpi->ct) {
+			    if(ct != ct_ndpi->ct) {
 					pr_info("%s: BUG! confirm ct %8p != %8p\n",__func__,
 						ct_ndpi->ct,ct);
-				} else {
+			    } else {
 				spin_lock_bh(&flow_new_lock);
 				list_del(&ct_ndpi->list);
 				COUNTER_D(ndpi_p_c_newflow);
@@ -1533,12 +1530,12 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 				if(_DBG_TRACE_CT_NC)
 				    pr_info("%s: confirm ct %8p pkt %d,%d\n",__func__,
 					ct_ndpi,(int)ct_ndpi->flinfo.p[0],(int)ct_ndpi->flinfo.p[1]);
-				}
+			    }
 			} else {
-				if(!ct_ndpi->trace)
-				    pr_info("%s: not confirmed %8p pkt %d,%d\n",__func__,
+			    if(!ct_ndpi->trace)
+				pr_info("%s: not confirmed %8p pkt %d,%d\n",__func__,
 					ct_ndpi, (int)ct_ndpi->flinfo.p[0],(int)ct_ndpi->flinfo.p[1]);
-				ct_ndpi->trace=1;
+			    ct_ndpi->trace=1;
 			}
 		}
 	}
@@ -2096,7 +2093,6 @@ ndpi_tg(struct sk_buff *skb, const struct xt_action_param *par)
 		int ct_dir;
 		bool flow_add = false, nat_start = false;
 
-//		if(ct_proto_get_flow_nat(c_proto)) break;
 		ct = nf_ct_get (skb, &ctinfo);
 		if(!ct) break;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
@@ -2853,6 +2849,119 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	return p;
 }
 
+static char *c_e_name[__IPCT_MAX] = {
+	"NEW", "REL", "DEL", "REPL", "ASSURE", "PINFO", "HELPER", "MARK", "SEQADJ", "SECMARK", "LABEL", "SYNPROXY"
+};
+static int c_e_name_l[__IPCT_MAX] = {
+	3, 3, 3, 4, 6, 5, 6, 4, 6, 7, 5, 8
+};
+
+static char *event_name(unsigned int events,char *buf, size_t len) {
+	int i;
+	char *out = buf;
+	for(i=0; events && i <= IPCT_SYNPROXY; events >>=1, i++) {
+		if(!(events & 1)) continue;
+		if(len < c_e_name_l[i]+2) continue;
+		if(out != buf) *out++ = ',';
+		memcpy(out,c_e_name[i],c_e_name_l[i]);
+		out += c_e_name_l[i];
+	}
+	*out = '\0';
+	return buf;
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+static int
+ndpi_conntrack_event(unsigned int events, const struct nf_ct_event *item) {
+#else
+static int
+ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
+#endif
+        struct nf_ct_event_notifier __rcu *p;
+        struct net *net;
+        struct nf_conn *ct = item->ct;
+        struct ndpi_net *n;
+	struct nf_ct_ext_labels *ext_l = NULL;
+	struct nf_ct_ext_ndpi *ct_ndpi;
+	char e_name[40];
+	int event_del = (events & (1 << IPCT_DESTROY)) ? 1:0;
+	int event_new = (events & ((1 << IPCT_NEW) | (1 << IPCT_RELATED))) ? 1:0;
+
+        net = nf_ct_net(ct);
+        n = ndpi_pernet(net);
+
+	ct_ndpi = nf_ct_get_ext_ndpi(ct, &ext_l, n->magic_ct);
+	if(_DBG_TRACE_CT) {
+		char ct_buf[96];
+		pr_info("EVENT %s ct_ndpi %8p ct %8p %s\n",
+			event_name(events, e_name, sizeof(e_name)),
+			(void*)ct_ndpi, (void*)ct,
+			ct_info(ct,ct_buf,sizeof(ct_buf),IP_CT_DIR_ORIGINAL));
+	}
+	if(ct_ndpi) {
+	    if(event_del) {
+		ct_ndpi_free_flow(n, ct, ext_l, ct_ndpi, FLOW_FREE_EVENT);
+	    } else
+	    if(event_new) {
+		spin_unlock_bh(&ct->lock);
+		// ct_ndpi->lock is locked.
+		if(ct_ndpi->check_ct) {
+			pr_info("%s: WW uncheck %8p\n",__func__,ct_ndpi);
+			ct_ndpi->check_ct = 0;
+		}
+		if(!list_deleted(&ct_ndpi->list)) {
+			spin_lock_bh(&flow_new_lock);
+			list_del(&ct_ndpi->list);
+			spin_unlock_bh(&flow_new_lock);
+			COUNTER_D(ndpi_p_c_newflow);
+			ct_ndpi->confirm = 1;
+		} else {
+			if(!ct_ndpi->confirm) {
+				pr_info("%s: BUG! list DELETED %8p\n",__func__,ct_ndpi);
+				print_ct_ndpi(ct_ndpi);
+			}  else  // delete before new(!)
+				COUNTER(ndpi_p_c_reord);
+		}
+		spin_unlock_bh(&ct_ndpi->lock);
+	    }
+	}
+        /* exec origin handler*/
+        rcu_read_lock();
+        p = rcu_dereference(n->nf_conntrack_event_cb_old);
+        if(p)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+                p->ct_event(events,item);
+#else
+                p->fcn(events,item);
+#endif
+        rcu_read_unlock();
+
+        return 0;
+}
+
+static struct nf_ct_hook ndpi_nf_conntrack_hook;
+static const struct nf_ct_hook *ndpi_nf_conntrack_hook_old = NULL;;
+
+static void ndpi_nfct_destroy(struct nf_conntrack *nfct) {
+	struct nf_conn *ct = (struct nf_conn *)nfct;
+
+	struct net *net;
+	struct ndpi_net *n;
+	struct nf_ct_ext_labels *ext_l = NULL;
+	struct nf_ct_ext_ndpi *ct_ndpi;
+
+	net = nf_ct_net(ct);
+	n = ndpi_pernet(net);
+	ct_ndpi = nf_ct_get_ext_ndpi(ct, &ext_l, n->magic_ct); 
+	if(ct_ndpi) {
+		if(_DBG_TRACE_CT || _DBG_TRACE_CT_NC)
+			pr_info("%s: ct %8p\n",__func__,ct_ndpi);
+		ct_ndpi_free_flow(n, ct, ext_l, ct_ndpi, FLOW_FREE_NONCT);
+	}
+
+	ndpi_nf_conntrack_hook_old->destroy(nfct);
+}
+
 static const char *__acerr2txt[] = {
     [ACERR_SUCCESS] = "OK", /* No error occurred */
     [ACERR_DUPLICATE_PATTERN] = "ERR:DUP", /* Duplicate patterns */
@@ -2953,29 +3062,6 @@ static struct nf_hook_ops nf_nat_ipv4_ops[] = {
 	}
 };
 
-static struct nf_ct_hook ndpi_nf_conntrack_hook;
-static const struct nf_ct_hook *ndpi_nf_conntrack_hook_old = NULL;;
-
-static void ndpi_nfct_destroy(struct nf_conntrack *nfct) {
-	struct nf_conn *ct = (struct nf_conn *)nfct;
-
-	struct net *net;
-	struct ndpi_net *n;
-	struct nf_ct_ext_labels *ext_l = NULL;
-	struct nf_ct_ext_ndpi *ct_ndpi;
-
-	net = nf_ct_net(ct);
-	n = ndpi_pernet(net);
-	ct_ndpi = nf_ct_get_ext_ndpi(ct, &ext_l, n->magic_ct); 
-	if(ct_ndpi) {
-		if(_DBG_TRACE_CT || _DBG_TRACE_CT_NC)
-			pr_info("%s: ct %8p\n",__func__,ct_ndpi);
-		ct_ndpi_free_flow(n, ct, ext_l, ct_ndpi, FLOW_FREE_NONCT);
-	}
-
-	ndpi_nf_conntrack_hook_old->destroy(nfct);
-}
-
 void set_nf_ct_hook_destroy(void) {
 	const struct nf_ct_hook __rcu *ct_hook;
 	rcu_read_lock();
@@ -2998,7 +3084,53 @@ void unset_nf_ct_hook_destroy(void) {
 	rcu_read_unlock_bh();
         synchronize_rcu();
 }
- 
+
+static void ndpi_nf_ct_event_onoff(struct net *net,int enable) {
+
+        struct nf_ct_event_notifier __rcu *p;
+        struct ndpi_net *n;
+                
+        n = ndpi_pernet(net);
+
+        if(enable) {
+                rcu_read_lock();
+                p = rcu_dereference(net->ct.nf_conntrack_event_cb);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+                n->ctnl_notifier.exp_event = p->exp_event;
+                n->ctnl_notifier.ct_event = ndpi_conntrack_event;
+#else
+                n->ctnl_notifier.fcn = ndpi_conntrack_event;
+#endif
+                n->sysctl_events = net->ct.sysctl_events;
+                rcu_assign_pointer(n->nf_conntrack_event_cb_old,p);
+                net->ct.sysctl_events = 1;
+                rcu_read_unlock();
+                rcu_assign_pointer(net->ct.nf_conntrack_event_cb,&n->ctnl_notifier);
+                synchronize_rcu();
+                pr_err("Enable events for ns %s\n",n->ns_name);
+        } else {
+                rcu_read_lock();
+                p = rcu_dereference(n->nf_conntrack_event_cb_old);
+                // FIXME net->ct.nf_conntrack_event_cb must be pointer to n->ctnl_notifier
+                rcu_assign_pointer(net->ct.nf_conntrack_event_cb,p);
+                rcu_assign_pointer(n->nf_conntrack_event_cb_old,NULL);
+                net->ct.sysctl_events = n->sysctl_events;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+                n->ctnl_notifier.exp_event = NULL;
+                n->ctnl_notifier.ct_event = NULL;
+#else
+                n->ctnl_notifier.fcn = NULL;
+#endif
+                rcu_read_unlock();
+                synchronize_rcu();
+                pr_err("Disable events for ns %s\n",n->ns_name);
+        }
+}
+
+/*
+ *
+ */
+
 static void __net_exit ndpi_net_exit(struct net *net)
 {
 	struct ndpi_net *n;
@@ -3440,140 +3572,6 @@ static int __net_init ndpi_net_init(struct net *net)
 
 	return -ENOMEM;
 }
-
-static char *c_e_name[__IPCT_MAX] = {
-	"NEW", "REL", "DEL", "REPL", "ASSURE", "PINFO", "HELPER", "MARK", "SEQADJ", "SECMARK", "LABEL", "SYNPROXY"
-};
-static int c_e_name_l[__IPCT_MAX] = {
-	3, 3, 3, 4, 6, 5, 6, 4, 6, 7, 5, 8
-};
-
-static char *event_name(unsigned int events,char *buf, size_t len) {
-	int i;
-	char *out = buf;
-	for(i=0; events && i <= IPCT_SYNPROXY; events >>=1, i++) {
-		if(!(events & 1)) continue;
-		if(len < c_e_name_l[i]+2) continue;
-		if(out != buf) *out++ = ',';
-		memcpy(out,c_e_name[i],c_e_name_l[i]);
-		out += c_e_name_l[i];
-	}
-	*out = '\0';
-	return buf;
-}
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-static int
-ndpi_conntrack_event(unsigned int events, const struct nf_ct_event *item) {
-#else
-static int
-ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
-#endif
-        struct nf_ct_event_notifier __rcu *p;
-        struct net *net;
-        struct nf_conn *ct = item->ct;
-        struct ndpi_net *n;
-	struct nf_ct_ext_labels *ext_l = NULL;
-	struct nf_ct_ext_ndpi *ct_ndpi;
-	char e_name[40];
-	int event_del = (events & (1 << IPCT_DESTROY)) ? 1:0;
-	int event_new = (events & ((1 << IPCT_NEW) | (1 << IPCT_RELATED))) ? 1:0;
-
-        net = nf_ct_net(ct);
-        n = ndpi_pernet(net);
-
-	ct_ndpi = nf_ct_get_ext_ndpi(ct, &ext_l, n->magic_ct);
-	if(_DBG_TRACE_CT) {
-		char ct_buf[96];
-		pr_info("EVENT %s ct_ndpi %8p ct %8p %s\n",
-			event_name(events, e_name, sizeof(e_name)),
-			(void*)ct_ndpi, (void*)ct,
-			ct_info(ct,ct_buf,sizeof(ct_buf),IP_CT_DIR_ORIGINAL));
-	}
-	if(ct_ndpi) {
-	    if(event_del) {
-		ct_ndpi_free_flow(n, ct, ext_l, ct_ndpi, FLOW_FREE_EVENT);
-	    } else
-	    if(event_new) {
-		spin_unlock_bh(&ct->lock);
-		// ct_ndpi->lock is locked.
-		if(ct_ndpi->check_ct) {
-			pr_info("%s: WW uncheck %8p\n",__func__,ct_ndpi);
-			ct_ndpi->check_ct = 0;
-		}
-		if(!list_deleted(&ct_ndpi->list)) {
-			spin_lock_bh(&flow_new_lock);
-			list_del(&ct_ndpi->list);
-			spin_unlock_bh(&flow_new_lock);
-			COUNTER_D(ndpi_p_c_newflow);
-			ct_ndpi->confirm = 1;
-		} else {
-			if(!ct_ndpi->confirm) {
-				pr_info("%s: BUG! list DELETED %8p\n",__func__,ct_ndpi);
-				print_ct_ndpi(ct_ndpi);
-			}  else  // delete before new(!)
-				COUNTER(ndpi_p_c_reord);
-		}
-		spin_unlock_bh(&ct_ndpi->lock);
-	    }
-	}
-        /* exec origin handler*/
-        rcu_read_lock();
-        p = rcu_dereference(n->nf_conntrack_event_cb_old);
-        if(p)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-                p->ct_event(events,item);
-#else
-                p->fcn(events,item);
-#endif
-        rcu_read_unlock();
-
-        return 0;
-}
-
-
-static void ndpi_nf_ct_event_onoff(struct net *net,int enable) {
-
-        struct nf_ct_event_notifier __rcu *p;
-        struct ndpi_net *n;
-                
-        n = ndpi_pernet(net);
-
-        if(enable) {
-                rcu_read_lock();
-                p = rcu_dereference(net->ct.nf_conntrack_event_cb);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-                n->ctnl_notifier.exp_event = p->exp_event;
-                n->ctnl_notifier.ct_event = ndpi_conntrack_event;
-#else
-                n->ctnl_notifier.fcn = ndpi_conntrack_event;
-#endif
-                n->sysctl_events = net->ct.sysctl_events;
-                rcu_assign_pointer(n->nf_conntrack_event_cb_old,p);
-                net->ct.sysctl_events = 1;
-                rcu_read_unlock();
-                rcu_assign_pointer(net->ct.nf_conntrack_event_cb,&n->ctnl_notifier);
-                synchronize_rcu();
-                pr_err("Enable events for ns %s\n",n->ns_name);
-        } else {
-                rcu_read_lock();
-                p = rcu_dereference(n->nf_conntrack_event_cb_old);
-                // FIXME net->ct.nf_conntrack_event_cb must be pointer to n->ctnl_notifier
-                rcu_assign_pointer(net->ct.nf_conntrack_event_cb,p);
-                rcu_assign_pointer(n->nf_conntrack_event_cb_old,NULL);
-                net->ct.sysctl_events = n->sysctl_events;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-                n->ctnl_notifier.exp_event = NULL;
-                n->ctnl_notifier.ct_event = NULL;
-#else
-                n->ctnl_notifier.fcn = NULL;
-#endif
-                rcu_read_unlock();
-                synchronize_rcu();
-                pr_err("Disable events for ns %s\n",n->ns_name);
-        }
-}
-
 
 static struct pernet_operations ndpi_net_ops = {
         .init   = ndpi_net_init,
