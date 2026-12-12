@@ -3,14 +3,16 @@
 
 #define A_LIST_SIZE 250
 #define A_LIST_LAST (A_LIST_SIZE-1)
+#define A_LIST_CACHE 8
 
 struct long_list {
 	struct list_head list;
-	spinlock_t	lock;
-	struct a_list	*empty;
+	struct list_head cache;
 	struct a_list	*curr;
+	spinlock_t	lock;
 	int		index;
 	int		allocated;
+	int		cache_cnt;
 	int		counter; // total elements
 };
 

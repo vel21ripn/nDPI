@@ -2114,15 +2114,14 @@ ndpi_tg(struct sk_buff *skb, const struct xt_action_param *par)
 		   	    nat_start = true;
 		    }
 		    if(!test_flow_yes(ct_ndpi)) {
-			set_flow_yes(ct_ndpi);
-			atomic_inc(&n->acc_work);
-			flow_add = true;
+			if(!long_list_insert(&n->flow_dump,ct_ndpi)) {
+			    set_flow_yes(ct_ndpi);
+			    atomic_inc(&n->acc_work);
+			    flow_add = true;
+			}
 		    }
 		}
 		spin_unlock_bh (&ct_ndpi->lock);
-
-		if(flow_add)
-		    long_list_insert(&n->flow_dump,ct_ndpi);
 
 		if(_DBG_TRACE_TG3 || _DBG_TRACE_NAT) {
 		    pr_info("target START ct_ndpi %8p ct %8p %s%s%s\n",
@@ -3206,7 +3205,8 @@ static void __net_exit ndpi_net_exit(struct net *net)
 			msleep_interruptible(50);
 		}
 	}
-
+	if(n->flow_dump.counter)
+		pr_info("%s: BUG! flow_dump long_list not empty (%d)\n",__func__,n->flow_dump.counter);
 	long_list_free(&n->flow_dump);
 	str_hosts_done(n->hosts);
 	kfree(n->str_buf);

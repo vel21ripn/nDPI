@@ -11,7 +11,7 @@
 static int id_block=1;
 #endif
 
-static struct a_list *a_list_init(struct long_list *ll);
+static struct a_list *a_list_insert(struct long_list *ll);
 static int _long_list_delete(struct long_list *ll,struct a_list *t,int index);
 static struct a_list * _long_list_next(struct long_list *ll);
 
@@ -41,27 +41,56 @@ static inline void _long_list_reset(struct long_list *ll) {
 struct long_list *long_list_init(struct long_list *ll) {
 	spin_lock_init(&ll->lock);
 	INIT_LIST_HEAD(&ll->list);
-	ll->empty  = NULL;
+	INIT_LIST_HEAD(&ll->cache);
 	_long_list_reset(ll);
 	ll->allocated = 0;
 	ll->counter   = 0;
+	ll->cache_cnt = 0;
 	return ll;
 }
 
-/* 
- * return new array and lock list else unlock list
+static void a_list_free(struct long_list *ll, struct a_list *tmp) {
+	list_del(&tmp->list);
+	ll->allocated --;
+	if(ll->cache_cnt < A_LIST_CACHE) {
+		list_add(&tmp->list,&ll->cache);
+		ll->cache_cnt++;
+	} else {
+		kfree(tmp);
+	}
+}
+
+/*
+ * ll->lock must be locked!
+ * ll->lock unlocked if no memory
  */
-
-static struct a_list *a_list_init(struct long_list *ll) {
+static struct a_list *a_list_alloc(struct long_list *ll) {
 	struct a_list *t;
-	int unlocked = 0;
-
-	if((t = xchg(&ll->empty,NULL)) == NULL) {
-		spin_unlock(&ll->lock);
+	t = list_first_entry_or_null(&ll->cache, struct a_list,list);
+	if(!t) {
+		spin_unlock_bh(&ll->lock);
 		t = kmalloc(sizeof(struct a_list),GFP_ATOMIC);
 		if(!t) return NULL; 
-		unlocked = 1;
+		spin_lock_bh(&ll->lock);
+	} else {
+		list_del(&t->list);
+		ll->cache_cnt--;
 	}
+	return t;
+}
+
+/* 
+ * return new empty array
+ * ll->lock must be locked!
+ * ll->lock unlocked if no memory
+ */
+
+static struct a_list *a_list_insert(struct long_list *ll) {
+	struct a_list *t;
+
+	t = a_list_alloc(ll);
+	if(t == NULL) return t; 
+	
 	INIT_LIST_HEAD(&t->list);
 #ifdef A_LIST_DBG
 	t->id = id_block++;
@@ -70,7 +99,6 @@ static struct a_list *a_list_init(struct long_list *ll) {
 	t->data[A_LIST_SIZE] = NULL;
 	t->counter = 0;
 	ll->allocated++;
-	if(unlocked) spin_lock(&ll->lock);
 	list_add(&t->list,&ll->list);
 	return t;
 }
@@ -79,48 +107,27 @@ static struct a_list *a_list_init(struct long_list *ll) {
  * return:
  *  0 - success
  *  1 - no memory
- *  2 - bug
  */
 
 int long_list_insert(struct long_list *ll,void *data) {
 	struct a_list *t;
-	int ret = 1;
-	spin_lock_bh(&ll->lock);
-	do {
-		if(list_empty(&ll->list)) {
-			t = a_list_init(ll);
-			if(!t) return ret;
-		} else {
-			t = list_first_entry(&ll->list,struct a_list, list);
-		}
-		if(!t->head) {
-			if(t->counter == A_LIST_SIZE) {
-				t = a_list_init(ll);
-				if(!t) return ret;
-			} else {
-				void **d = &t->data[t->head+1];
-				/* t->data[A_LIST_SIZE] is NULL */
-				while(*d) d++;
 
-				if( d != &t->data[A_LIST_SIZE]) {
-					*d = data;
-					t->counter++;
-					ll->counter++;
-					ret = 0;
-				} else {
-					pr_err("%s: BUG! i == A_LIST_SIZE\n",__func__);
-					ret = 2;
-				}
-				break;
-			}
-		}
-		t->data[--t->head] = data;
-		t->counter++;
-		ll->counter++;
-		ret = 0;
-	} while(0);
+	spin_lock_bh(&ll->lock);
+	if(list_empty(&ll->list)) {
+		t = a_list_insert(ll);
+		if(!t) return 1;
+	} else 
+		t = list_first_entry(&ll->list,struct a_list, list);
+
+	if(!t->head) {
+		t = a_list_insert(ll);
+		if(!t) return 1;
+	}
+	t->data[--t->head] = data;
+	t->counter++;
+	ll->counter++;
 	spin_unlock_bh(&ll->lock);
-	return ret;
+	return 0;
 }
 
 /*
@@ -155,12 +162,7 @@ static int _long_list_delete(struct long_list *ll,struct a_list *t,int index) {
 			ret = 1;
 			break;
 		}
-		list_del(&t->list);
-		if(!ll->empty)
-			ll->empty = t;
-		    else 
-			kfree(t);
-		ll->allocated--;
+		a_list_free(ll,t);
 		ret = 2;
 	} while(0);
 	spin_unlock_bh(&ll->lock);
@@ -246,13 +248,22 @@ void long_list_free(struct long_list *ll) {
 	spin_lock_bh(&ll->lock);
 	t = list_first_entry_or_null(&ll->list,struct a_list, list);
 	while(t) {
-		if(list_is_last(&t->list,&ll->list)) break;
-		n = list_next_entry(t, list);
+		n = list_is_last(&t->list,&ll->list) ? NULL : list_next_entry(t, list);
 		list_del(&t->list);
 		ll->allocated--;
+		if(t->counter) pr_info("%s: BUG! a_list data not empty (%d)\n",__func__,t->counter);
+		kfree(t);
 		t = n;
 	}
-	if(ll->empty) kfree(ll->empty);
+	t = list_first_entry_or_null(&ll->cache,struct a_list, list);
+	while(t) {
+		n = list_is_last(&t->list,&ll->cache) ? NULL : list_next_entry(t, list);
+		list_del(&t->list);
+		ll->cache_cnt--;
+		if(t->counter) pr_info("%s: BUG! a_list cache not empty (%d)\n",__func__,t->counter);
+		kfree(t);
+		t = n;
+	}
 	spin_unlock_bh(&ll->lock);
 }
 
@@ -326,8 +337,7 @@ int _long_list_merge(struct long_list *ll, struct a_list *to,struct a_list *from
 	to->counter += e_count;
 	from->counter -= e_count;
 
-	list_del(&from->list);
-	ll->allocated--;
+	a_list_free(ll,from);
 	// pr_info("%s: merge success\n",__func__);
 	return 0;
 }
