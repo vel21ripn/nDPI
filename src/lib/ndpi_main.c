@@ -140,6 +140,7 @@
 #include "inc_generated/ndpi_asn_roblox.c.inc"
 #include "inc_generated/ndpi_asn_imo.c.inc"
 #include "inc_generated/ndpi_asn_badoo.c.inc"
+#include "inc_generated/ndpi_asn_anthropic.c.inc"
 #include "inc_generated/ndpi_domains_ms_office365_match.c.inc"
 #include "inc_generated/ndpi_domains_ms_onedrive_match.c.inc"
 #include "inc_generated/ndpi_domains_ms_outlook_match.c.inc"
@@ -4923,6 +4924,10 @@ int ndpi_finalize_initialization(struct ndpi_detection_module_struct *ndpi_str) 
   if(is_ip_list_enabled(ndpi_str, NDPI_PROTOCOL_BADOO)) {
     ndpi_init_ptree_ipv4(ndpi_str->protocols->v4, ndpi_protocol_badoo_protocol_list);
     ndpi_init_ptree_ipv6(ndpi_str, ndpi_str->protocols->v6, ndpi_protocol_badoo_protocol_list_6);
+  }
+  if(is_ip_list_enabled(ndpi_str, NDPI_PROTOCOL_ANTHROPIC)) {
+    ndpi_init_ptree_ipv4(ndpi_str->protocols->v4, ndpi_protocol_anthropic_protocol_list);
+    ndpi_init_ptree_ipv6(ndpi_str, ndpi_str->protocols->v6, ndpi_protocol_anthropic_protocol_list_6);
   }
   if(is_ip_list_enabled(ndpi_str, NDPI_PROTOCOL_GITHUB)) {
     ndpi_init_ptree_ipv4(ndpi_str->protocols->v4, ndpi_protocol_github_protocol_list);
@@ -9923,21 +9928,23 @@ int search_into_bittorrent_cache(struct ndpi_detection_module_struct *ndpi_struc
 
 static void check_tcp_flags(struct ndpi_detection_module_struct *ndpi_struct, struct ndpi_flow_struct *flow) {
   // printf("[TOTAL] %u / %u [tot: %u]\n", flow->core.packet_direction_complete_counter[0], flow->core.packet_direction_complete_counter[1], flow->core.all_packets_counter);
-  bool is_probing = false;
+  const char *issue = NULL, *reason = NULL;
 
   if((flow->metadata.l4.tcp.cli2srv_tcp_flags & TH_SYN)
      && (flow->metadata.l4.tcp.srv2cli_tcp_flags & TH_RST)
      && (flow->core.packet_counter == 0 /* Ignore connections terminated by RST but that exchanged data (3WH + RST) */))
-    ndpi_set_risk(ndpi_struct, &flow->core, NDPI_TCP_ISSUES, "Connection refused (server)"), is_probing = true;
+    issue = "Connection refused (server)", reason = "Server answered the SYN with a RST, no data exchanged";
   else if((flow->metadata.l4.tcp.cli2srv_tcp_flags & TH_SYN)
 	  && (flow->metadata.l4.tcp.cli2srv_tcp_flags & TH_RST)
 	  && (flow->core.packet_counter == 0 /* Ignore connections terminated by RST but that exchanged data (3WH + RST) */))
-    ndpi_set_risk(ndpi_struct, &flow->core, NDPI_TCP_ISSUES, "Connection refused (client)"), is_probing = true;
+    issue = "Connection refused (client)", reason = "Client sent SYN then RST, no data exchanged";
   else if((flow->metadata.l4.tcp.srv2cli_tcp_flags & TH_RST) && (flow->core.packet_direction_complete_counter[1 /* server -> client */] == 1))
-    ndpi_set_risk(ndpi_struct, &flow->core, NDPI_TCP_ISSUES, "Connection refused"), is_probing = true;
+    issue = "Connection refused", reason = "Server replied only with a RST";
 
-  if(is_probing)
-    ndpi_set_risk(ndpi_struct, &flow->core, NDPI_PROBING_ATTEMPT, "TCP probing attempt");
+  if(reason) {
+    ndpi_set_risk(ndpi_struct, &flow->core, NDPI_TCP_ISSUES, (char*)issue);
+    ndpi_set_risk(ndpi_struct, &flow->core, NDPI_PROBING_ATTEMPT, (char*)reason);
+  }
 }
 
 /* ******************************************************************** */
@@ -10007,7 +10014,7 @@ static void check_probing_attempt(struct ndpi_detection_module_struct *ndpi_str,
 	switch(flow->core.detected_protocol_stack[0]) {
 	case NDPI_PROTOCOL_SSH:
 	  if(flow->metadata.protos.ssh.hassh_server[0] == '\0')
-	    ndpi_set_risk(ndpi_str, &flow->core, NDPI_PROBING_ATTEMPT, "SSH Probing");
+	    ndpi_set_risk(ndpi_str, &flow->core, NDPI_PROBING_ATTEMPT, "SSH probing: SSH session without server key exchange (no HASSH)");
 	  break;
 
 	case NDPI_PROTOCOL_TLS:
@@ -10016,7 +10023,7 @@ static void check_probing_attempt(struct ndpi_detection_module_struct *ndpi_str,
 	case NDPI_PROTOCOL_MAIL_IMAPS:
 	case NDPI_PROTOCOL_DTLS:
 	  if(flow->core.host_server_name == NULL)
-	    ndpi_set_risk(ndpi_str, &flow->core, NDPI_PROBING_ATTEMPT, "TLS Probing");
+	    ndpi_set_risk(ndpi_str, &flow->core, NDPI_PROBING_ATTEMPT, "TLS probing: TLS session without server name (no SNI)");
 	  break;
 	}
       }
@@ -10287,9 +10294,19 @@ static void internal_giveup(struct ndpi_detection_module_struct *ndpi_struct,
       }
     }
 
-    if(trigger_risk)
-      ndpi_set_risk(ndpi_struct, &flow->core, NDPI_MISMATCHING_PROTOCOL_WITH_IP,
-		    "nDPI protocol does not match the server IP address");
+    if(trigger_risk) {
+      char buf[128];
+      char *detected = ndpi_get_proto_name(ndpi_struct, flow->core.detected_protocol_stack[0]);
+
+      if(flow->core.guessed_protocol_id_by_ip == NDPI_PROTOCOL_UNKNOWN)
+	snprintf(buf, sizeof(buf), "%s protocol detected but server IP is not a known %s address",
+		 detected, detected);
+      else
+	snprintf(buf, sizeof(buf), "%s protocol detected but server IP belongs to %s",
+		 detected, ndpi_get_proto_name(ndpi_struct, flow->core.guessed_protocol_id_by_ip));
+
+      ndpi_set_risk(ndpi_struct, &flow->core, NDPI_MISMATCHING_PROTOCOL_WITH_IP, buf);
+    }
   }
 
   NDPI_DTRACE5(flow_classified,
