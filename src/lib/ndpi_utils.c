@@ -1661,8 +1661,9 @@ void ndpi_ssh_serialize_csv(ndpi_serializer *serializer,
 }
 
 /* ********************************** */
-#warning dpi2json
 /* NOTE: serializer must have been already initialized */
+/* ********************************** */
+
 int ndpi_dpi2json(struct ndpi_detection_module_struct *ndpi_struct,
 		  struct ndpi_flow_struct *flow,
 		  ndpi_protocol l7_protocol,
