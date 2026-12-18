@@ -231,6 +231,7 @@ struct ndpi_detection_module_config_struct {
   int tcp_fingerprint_raw_enabled;
   int ndpi_fingerprint_enabled;
   int ndpi_server_fingerprint_enabled;
+  int tlsf_fingerprint_enabled;
   ndpi_fingerprint_format ndpi_fingerprint_format;
 
   char filename_config[CFG_MAX_LEN];
@@ -658,8 +659,6 @@ struct ndpi_detection_module_struct {
 
 int is_proto_enabled(struct ndpi_detection_module_struct *ndpi_str, int protoId);
 int is_flowrisk_enabled(struct ndpi_detection_module_struct *ndpi_str, ndpi_risk_enum flowrisk_id);
-int ndpi_tls_key_share_group_is_pq(u_int16_t group_id);
-bool ndpi_is_grease_value(u_int16_t value);
 
 void ndpi_register_dissector(char *dissector_name, struct ndpi_detection_module_struct *ndpi_str,
 			     void (*func)(struct ndpi_detection_module_struct *,
@@ -877,6 +876,11 @@ u_int64_t mining_make_lru_cache_key(struct ndpi_flow_struct *flow);
 
 /* nDPI fingerprint */
 char* ndpi_compute_ndpi_flow_fingerprint(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow);
+
+/* TLSF-C, TLSF-S, TLSF-CS (ndpi_fingerprint.c) */
+void ndpi_compute_tlsf_client(const ndpi_tls_client_info *c, char *out, u_int out_len);
+void ndpi_compute_tlsf_server(const ndpi_tls_server_info *s, char *out, u_int out_len);
+void ndpi_compute_tlsf_cs(struct ndpi_detection_module_struct *ndpi_str, struct ndpi_flow_struct *flow);
 
 /* Plugins */
 void ndpi_unload_protocol_plugins(struct ndpi_detection_module_struct *ndpi_struct);

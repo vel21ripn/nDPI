@@ -8183,6 +8183,20 @@ void ndpi_free_flow_data_protos(struct ndpi_flow_struct* flow) {
 	flow->metadata.protos.ssh.client_mac_s2c = NULL;
       }
 
+      if(flow->metadata.protos.ssh.server_cipher_c2s) {
+	ndpi_free(flow->metadata.protos.ssh.server_cipher_c2s);
+	flow->metadata.protos.ssh.server_cipher_c2s = NULL;
+      }
+      if(flow->metadata.protos.ssh.server_cipher_s2c) {
+	ndpi_free(flow->metadata.protos.ssh.server_cipher_s2c);
+	flow->metadata.protos.ssh.server_cipher_s2c = NULL;
+      }
+
+      if(flow->metadata.protos.ssh.kexinit_buf) {
+	ndpi_free(flow->metadata.protos.ssh.kexinit_buf);
+	flow->metadata.protos.ssh.kexinit_buf = NULL;
+      }
+
       if(flow->metadata.protos.ssh.negotiated_hostkey_alg) {
 	ndpi_free(flow->metadata.protos.ssh.negotiated_hostkey_alg);
 	flow->metadata.protos.ssh.negotiated_hostkey_alg = NULL;
@@ -9997,6 +10011,8 @@ static void internal_giveup(struct ndpi_detection_module_struct *ndpi_struct,
      && (flow->core.confidence != NDPI_CONFIDENCE_MATCH_BY_IP)) {
     ndpi_compute_ndpi_flow_fingerprint(ndpi_struct, flow);
   }
+
+  ndpi_compute_tlsf_cs(ndpi_struct, flow);
 
   if(flow->core.detected_protocol_stack[0] != NDPI_PROTOCOL_UNKNOWN) {
     check_proto_on_non_std_port_risk(ndpi_struct, flow);

@@ -1426,12 +1426,19 @@ static void handleTLSBlockStat(struct ndpi_detection_module_struct *ndpi_struct,
 
 /* **************************************** */
 
+/* A HelloRetryRequest is a ServerHello with this random (RFC 8446 4.1.3) */
+static const u_int8_t hello_retry_request_random[32] = {
+  0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+  0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
+};
+
 static int processHandshakeTLSBlock(struct ndpi_detection_module_struct *ndpi_struct,
 				    struct ndpi_flow_struct *flow) {
   struct ndpi_packet_struct *packet = ndpi_get_packet_struct(ndpi_struct);
   int ret;
   int is_dtls = packet->udp || flow->metadata.stun.maybe_dtls;
   u_int8_t handshake_type = packet->payload[0];
+  int is_hrr;
 
 #ifdef DEBUG_TLS
   printf("[TLS] Processing block %u\n", packet->payload[0]);
@@ -1475,6 +1482,11 @@ static int processHandshakeTLSBlock(struct ndpi_detection_module_struct *ndpi_st
     break;
 
   case 0x02: /* Server Hello */
+    /* Version (2) and random (32) after the handshake header (4) */
+    is_hrr = !is_dtls && (packet->payload_packet_len >= 38) &&
+      (memcmp(&packet->payload[6], hello_retry_request_random, sizeof(hello_retry_request_random)) == 0);
+    flow->metadata.protos.tls_quic.hello_retry_request = is_hrr;
+
     flow->metadata.protos.tls_quic.server_hello_processed = 1;
     flow->metadata.protos.tls_quic.ch_direction = !packet->packet_direction;
     processClientServerHello(ndpi_struct, flow, 0);
@@ -1485,7 +1497,8 @@ static int processHandshakeTLSBlock(struct ndpi_detection_module_struct *ndpi_st
 	   flow->metadata.protos.tls_quic.ssl_version);
 #endif
 
-    if(!is_dtls && flow->metadata.protos.tls_quic.ssl_version >= 0x0304 /* TLS 1.3 */)
+    if(!is_dtls && !is_hrr /* The real ServerHello follows */
+       && flow->metadata.protos.tls_quic.ssl_version >= 0x0304 /* TLS 1.3 */)
       flow->core.tls_quic.certificate_processed = 1; /* No Certificate with TLS 1.3+ */
 
     if(is_dtls && flow->metadata.protos.tls_quic.ssl_version == 0xFEFC /* DTLS 1.3 */)
@@ -1526,9 +1539,14 @@ static int processHandshakeTLSBlock(struct ndpi_detection_module_struct *ndpi_st
 
       if(offset < packet->payload_packet_len &&
 	 packet->payload[hdr_len] == 0x03 /* named_curve */) {
+	flow->metadata.protos.tls_quic.key_exchange_group =
+	  (packet->payload[hdr_len+1] << 8) + packet->payload[hdr_len+2];
 	offset += 1 + packet->payload[offset];
 
-	if(offset + 2 <= packet->payload_packet_len)
+	/* The signature algorithm is there only in (D)TLS 1.2: before, these bytes are the signature length */
+	if((offset + 2 <= packet->payload_packet_len) &&
+	   ((flow->metadata.protos.tls_quic.ssl_version == 0x0303 /* TLS 1.2 */) ||
+	    (flow->metadata.protos.tls_quic.ssl_version == 0xFEFD /* DTLS 1.2 */)))
 	  flow->metadata.protos.tls_quic.signature_algorithms =
 	    (packet->payload[offset] << 8) + packet->payload[offset+1];
       }
@@ -1657,7 +1675,12 @@ int ndpi_search_tls_tcp_internal(struct ndpi_detection_module_struct *ndpi_struc
 #endif
 
     if(content_type == 0x14 /* Change Cipher Spec */) {
-      if(len == 6 &&
+      /*
+	After a HelloRetryRequest it is the TLS 1.3 dummy ChangeCipherSpec (RFC 8446 D.4):
+	the second ClientHello and ServerHello that follow it are in clear
+	(both sides send it before their second hello)
+      */
+      if(len == 6 && !flow->metadata.protos.tls_quic.hello_retry_request &&
          message->buffer[1] == 0x03 && /* TLS >= 1.0 */
          ((message->buffer[3] << 8) + (message->buffer[4])) == 1) {
 #ifdef DEBUG_TLS
@@ -3096,10 +3119,13 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
       if(flow->metadata.protos.tls_quic.ssl_version == 0)
         flow->metadata.protos.tls_quic.ssl_version = tls_version;
 
+      if(ja->server.num_key_share_groups > 0)
+        flow->metadata.protos.tls_quic.key_exchange_group = ja->server.key_share_group[0];
+
       if(!is_dtls && flow->metadata.protos.tls_quic.client_hello_processed &&
          flow->metadata.protos.tls_quic.ssl_version == 0x0304 &&
          ja->server.num_key_share_groups > 0 &&
-         ndpi_tls_key_share_group_is_pq(ja->server.key_share_group[0]) == 0) {
+         ndpi_tls_group_kex_level(ja->server.key_share_group[0]) == NDPI_KEX_LEVEL_CLASSICAL) {
         char risk_info[64];
         char unknown_group[8];
         snprintf(risk_info, sizeof(risk_info),
@@ -3108,9 +3134,17 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
         ndpi_set_risk(ndpi_struct, &flow->core, NDPI_NON_PQC_FLOW, risk_info);
       }
 
+      /* Computed once: on the real ServerHello, not on the HelloRetryRequest */
       if(ndpi_struct->cfg.ndpi_server_fingerprint_enabled
-	 && (flow->metadata.ndpi.server_fingerprint == NULL))
+	 && (flow->metadata.ndpi.server_fingerprint == NULL)
+	 && !flow->metadata.protos.tls_quic.hello_retry_request)
 	ndpi_compute_tls_server_fingerprint(flow, is_dtls, quic_version, s);
+
+      if(ndpi_struct->cfg.tlsf_fingerprint_enabled
+	 && !is_dtls
+	 && (flow->metadata.ndpi.tlsf_server[0] == '\0')
+	 && !flow->metadata.protos.tls_quic.hello_retry_request)
+	ndpi_compute_tlsf_server(s, flow->metadata.ndpi.tlsf_server, sizeof(flow->metadata.ndpi.tlsf_server));
 
       if(ndpi_struct->cfg.tls_ja3s_fingerprint_enabled) {
          u_int16_t ja_str_len;
@@ -3157,7 +3191,8 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
         printf("[JA3] Server: %s \n", flow->metadata.protos.tls_quic.ja3_server);
 #endif
 
-	if(ndpi_struct->cfg.tls_ja_data_enabled) {
+	if(ndpi_struct->cfg.tls_ja_data_enabled
+	   && !flow->metadata.protos.tls_quic.hello_retry_request /* Copied once: from the real ServerHello */) {
 	  if(flow->metadata.protos.tls_quic.ja_server == NULL) {
 	    flow->metadata.protos.tls_quic.ja_server = ndpi_malloc(sizeof(ndpi_tls_server_info));
 
@@ -3276,6 +3311,7 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
 #endif
 
 	    this_is_not_safari = 1; /* NOTE: BugSur and up have grease support */
+	    ja->client.grease_flags |= 0x01;
 	  }
 
 	  i += 2;
@@ -3393,7 +3429,8 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
 		  printf("Client TLS Invalid extensions %u\n", ja->client.num_tls_extensions);
 #endif
 		}
-	      }
+	      } else
+		ja->client.grease_flags |= 0x02;
 
 	      if(extension_id == 0 /* server name */) {
 		u_int16_t len;
@@ -3534,7 +3571,8 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
 			printf("Client TLS Invalid num group %u\n", ja->client.num_supported_groups);
 #endif
 		      }
-		    }
+		    } else
+		      ja->client.grease_flags |= 0x04;
 		  }
 		} else {
 		  invalid_ja = 1;
@@ -3943,7 +3981,7 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
                            extn_offset,
                            group_id, key_extn_len);
   #endif
-		    if(group_id != 0x2A2A /* Skip GREASE */) {
+		    if(!ndpi_is_grease_value(group_id)) {
 		      if(ja->client.num_key_share_groups < MAX_NUM_JA)
 			ja->client.key_share_group[ja->client.num_key_share_groups++] = group_id;
 		    }
@@ -3968,6 +4006,10 @@ static int _processClientServerHello(struct ndpi_detection_module_struct *ndpi_s
 	      /* Compute JA4 client */
 
 compute_ja4c:
+	      /* Before ndpi_compute_ja4(), that sorts the ciphers and the groups in place */
+	      if(ndpi_struct->cfg.tlsf_fingerprint_enabled && !is_dtls && (flow->metadata.ndpi.tlsf_client[0] == '\0'))
+		ndpi_compute_tlsf_client(&ja->client, flow->metadata.ndpi.tlsf_client, sizeof(flow->metadata.ndpi.tlsf_client));
+
 	      if(ndpi_struct->cfg.tls_ja4c_fingerprint_enabled) {
 	        ndpi_compute_ja4(ndpi_struct, flow, quic_version, ja);
 		tls_match_ja4(ndpi_struct, flow);
