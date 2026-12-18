@@ -3,13 +3,36 @@
 -----------------
 
 This version works without patches for the kernel.
-The minimum required kernel version is 5.1.
+The minimum required kernel version is 4.4.
+If you need to use the extension 'connlabel' you need
+to use a patch for the kernel.
+
+Linux kernels 5.18 and higher that do not support
+CONFIG_LIVEPATCH require a patch.
 
 --------------------------------------------------------
 2. The minimum requirements for the kernel configuration
 --------------------------------------------------------
 
-Kernel version >= 5.1
+Kernel version >= 5.18 with "Kernel Live Patching"
+
+  Processor type and features  --->
+    [*] Kernel Live Patching
+  Networking support  --->
+    Networking options  --->
+    [*] Network packet filtering framework (Netfilter)  --->
+        Core Netfilter Configuration  --->
+          Netfilter connection tracking support (M/Y)
+	  "connlabel" match support (M)
+
+  or
+
+    CONFIG_LIVEPATCH=y
+    CONFIG_NF_CONNTRACK=m or y
+    CONFIG_NF_CONNTRACK_LABELS=y
+    CONFIG_NETFILTER_XT_MATCH_CONNLABEL=m
+
+Kernel version >= 5.18 with patch, without "Kernel Live Patching"
 
   Networking support  --->
     Networking options  --->
@@ -17,29 +40,40 @@ Kernel version >= 5.1
         Core Netfilter Configuration  --->
           Netfilter connection tracking support (M/Y)
 	  "connlabel" match support (M)
-	  Connection tracking netlink interface (M)
 
   or
 
     CONFIG_NF_CONNTRACK=m or y
     CONFIG_NF_CONNTRACK_LABELS=y
     CONFIG_NETFILTER_XT_MATCH_CONNLABEL=m
-    CONFIG_NF_CT_NETLINK=m
 
-Proper operation requires sys.net.netfilter.nf_conntrack_events=1
+Kernel version >= 4.4
 
-For the module to function correctly, it needs to receive events regarding 
-the creation and destroying of connections from the nf_conntrack subsystem.
-Minimum setup:
+  Networking support  --->
+    Networking options  --->
+    [*] Network packet filtering framework (Netfilter)  --->
+        Core Netfilter Configuration  --->
+          Netfilter connection tracking support (M/Y)
+	  "connlabel" match support (M)
+          Number of custom extend (1) (if patched kernel)
 
-    iptables -t raw -A PREROUTING -j CT --ctevents new,destroy
-    iptables -t raw -A OUTPUT -j CT --ctevents new,destroy
+  Check your kernel configuration file.
+  For non-patched kernel there should be:
 
-(By default, the kernel passes all state change events to nf_conntrack)
+    CONFIG_NF_CONNTRACK=m or y
+    CONFIG_NF_CONNTRACK_LABELS=y
+    CONFIG_NETFILTER_XT_MATCH_CONNLABEL=m
+    CONFIG_UNUSED_SYMBOLS=y
+
+  For patched kernel there should be:
+
+    CONFIG_NF_CONNTRACK=m or y
+    CONFIG_NF_CONNTRACK_CUSTOM=1
+    CONFIG_UNUSED_SYMBOLS=y
 
 !!Incompatibility!!
 
-The connlabel extension uses a 128-bit field to store connection data, 
+The connlabel extension uses a 128-bit field to store connection data,
 which makes it impossible to use the connlabel and openvswitch (NF_CONNTRACK_OVS)
 extensions in conjunction with nDPI.
 
@@ -69,8 +103,8 @@ or if you want to compile the module to another kernel configuration.
 
   For compile with debug messages (not for production)
 
-	./autogen.sh
-	./configure --enable-debug-messages
+	./autogen.sh --enable-debug-messages
+	./configure
 	cd  ndpi-netfilter
 	make
 
@@ -236,10 +270,19 @@ to be moved to the 'mangle/FORWARD' and 'mangle/INPUT' chains.
 In case you want to stop using the nDPI kernel module, first remove every
 iptables rule for nDPI and then type (as root):
 
-	iptables -F ; iptables -t raw -F iptables -t nat -F; iptables -t mangle -F
+Without livepatch
+
 	conntrack -F
-	cat /proc/net/xt_ndpi/flows >/dev/zero
-	rmmod xt_ndpi || (sleep 2 ; rmmod xt_ndpi)
+	rmmod xt_ndpi
+
+With livepatch
+        
+	conntrack -F
+	sleep 1
+	echo 0 >/sys/kernel/livepatch/xt_ndpi/enabled
+	sleep 1
+	rmmod xt_ndpi
+
 
 --------------------
 6. Module parameters

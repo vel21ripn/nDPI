@@ -10,6 +10,7 @@
 
 #include <linux/netfilter/x_tables.h>
 #include <net/netfilter/nf_conntrack_ecache.h>
+#include <linux/uaccess.h>
 
 #include "ndpi_config.h"
 #undef HAVE_HYPERSCAN

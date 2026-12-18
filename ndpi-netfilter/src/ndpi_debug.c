@@ -51,8 +51,6 @@ static struct dbg_ipt_names dbg_ipt_names [] = {
 //	{1 << DBG_TRACE_GPROC_I,"procfs_get_ip"},
 	{1 << DBG_TRACE_MATCH_CMD,"match_cmd"},
 	{1 << DBG_TRACE_NETNS,"netns"},
-	{1 << DBG_TRACE_CT_NC,"ct_nc"},
-	{1 << DBG_TRACE_FLOW,"flow"},
 }; // 27 < 32
 #endif
 
@@ -176,8 +174,8 @@ void print_ct_ndpi(struct nf_ct_ext_ndpi *ct_ndpi) {
 		strcpy(f_buf,"V6");
 		sprintf(pr_buf,"%d",ct_ndpi->l4_proto);
 	 	snprintf(a_buf,sizeof(a_buf), "%pI6c.%hu -> %pI6c.%hu",
-			&ct_ndpi->flinfo.ip_s, ntohs(ct_ndpi->flinfo.sport),
-			&ct_ndpi->flinfo.ip_d, ntohs(ct_ndpi->flinfo.dport));
+			&ct_ndpi->flinfo.tuple_ip_s, ntohs(ct_ndpi->flinfo.tuple_sport),
+			&ct_ndpi->flinfo.tuple_ip_d, ntohs(ct_ndpi->flinfo.tuple_dport));
 	} else {
 		strcpy(f_buf,"V4");
 		switch(ct_ndpi->l4_proto) {
@@ -190,13 +188,10 @@ void print_ct_ndpi(struct nf_ct_ext_ndpi *ct_ndpi) {
 		  default: sprintf(pr_buf,"%d",ct_ndpi->l4_proto);
 		}
 		snprintf(a_buf,sizeof(a_buf), "%pI4:%hu -> %pI4:%hu",
-			&ct_ndpi->flinfo.ip_s, ntohs(ct_ndpi->flinfo.sport),
-			&ct_ndpi->flinfo.ip_d, ntohs(ct_ndpi->flinfo.dport));
+			&ct_ndpi->flinfo.tuple_ip_s, ntohs(ct_ndpi->flinfo.tuple_sport),
+			&ct_ndpi->flinfo.tuple_ip_d, ntohs(ct_ndpi->flinfo.tuple_dport));
 	}
-	pr_info("ct_ndpi %8p %s %s %s %s%s%s%s%s%s%s\n",(void *)ct_ndpi,f_buf,pr_buf,a_buf,
-			list_deleted(&ct_ndpi->list) ? " notnew":" new",
-			ct_ndpi->confirm             ? " conf":"",
-			ct_ndpi->unconfirm           ? " unconf":"",
+	pr_info("ct_ndpi %8p %s %s %s %s%s%s%s\n",(void *)ct_ndpi,f_buf,pr_buf,a_buf,
 			test_for_delete(ct_ndpi)     ? " for_del":" not_del",
 			test_detect_done(ct_ndpi)    ? " dpi":" process",
 			test_flow_info(ct_ndpi)      ? " data":" empty",
@@ -291,13 +286,14 @@ void packet_trace(const struct sk_buff *skb,const struct nf_conn * ct,
 		 if(iph->protocol == IPPROTO_TCP) {
 			int f_i = 0;
 			struct tcphdr *tcph = (struct tcphdr *)udph;
+			if(tcph->syn ||tcph->fin || tcph->rst) tcp_flags[f_i++]=' ';
 			if(tcph->syn) tcp_flags[f_i++]='S';
 			if(tcph->fin) tcp_flags[f_i++]='F';
 			if(tcph->rst) tcp_flags[f_i++]='R';
 			if(f_i)       tcp_flags[f_i++]=' ';
 			tcp_flags[f_i++]='\0';
 		 }
-		 pr_info("%-13s skb %8p ct %8p %s%slen %d%s%s\n",
+		 pr_info("%-13s skb %8p ct %8p %s%s len %d%s%s\n",
 			msg ? msg:"",(void *)skb,(void *)ct,ct_buf,tcp_flags,skb->len,ndpi_info,buf);
   	} else
 		 pr_info("%-13s skb %8p ct %8p %s len %d%s%s\n",

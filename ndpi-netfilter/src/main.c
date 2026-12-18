@@ -48,22 +48,22 @@
 #endif
 #include <asm/percpu.h>
 
+#ifndef CONFIG_NF_CONNTRACK_CUSTOM
+#define CONFIG_NF_CONNTRACK_CUSTOM 0
+#endif
+
+
 #include <linux/netfilter/x_tables.h>
 #include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_helper.h>
 #include <net/netfilter/nf_conntrack_extend.h>
-#include <net/netfilter/nf_conntrack_ecache.h>
+#include <net/netfilter/nf_conntrack_tuple.h>
 #include <net/netfilter/nf_nat.h>
 #include <linux/ktime.h>
 #include <linux/rcupdate.h>
 
-#include <linux/random.h>
-
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,12,0)
 #define IP_CT_UNTRACKED IP_CT_NUMBER
-#endif
-
-#ifndef CONFIG_NF_CONNTRACK_EVENTS
-#error NF_CONNTRACK_EVENTS not enabled
 #endif
 
 #define BT_ANNOUNCE
@@ -75,7 +75,6 @@
 
 #include "xt_ndpi.h"
 #include "ndpi_static_bitmap.h"
-#include "ndpi_long_list.h"
 
 #include "../lib/third_party/include/ndpi_patricia.h"
 
@@ -114,7 +113,25 @@ static char cfg_name[]="cfg";
 static char hash_ja_name[]="hash_ja4";
 static char hash_sha1_name[]="hash_sha1";
 
-static  struct module *nfnl_mod = NULL;
+#ifdef CONFIG_NF_CONNTRACK_DESTROY_HOOK
+#define USE_NF_CONNTRACK_DESTROY_HOOK
+#elif LINUX_VERSION_CODE > KERNEL_VERSION(5,19,0)
+#ifndef USE_LIVEPATCH
+#define USE_LIVEPATCH
+#endif
+#endif
+
+#ifdef USE_LIVEPATCH
+#if IS_ENABLED(CONFIG_LIVEPATCH)
+#include <linux/livepatch.h>
+#include <linux/rculist_nulls.h>
+
+typedef void (*ndpi_conntrack_destroy_ptr) (struct nf_conntrack *);
+ndpi_conntrack_destroy_ptr __rcu nf_conntrack_destroy_cb;
+#else
+#error "CONFIG_LIVEPATCH not enabled"
+#endif
+#endif
 
 #define PROC_REMOVE(pde,net) proc_remove(pde)
 
@@ -155,11 +172,19 @@ static inline const struct net_device *xt_out(const struct xt_action_param *par)
 #define refcount_dec_and_test(a) atomic_sub_and_test((int) 1,(a))
 #endif
 
+// for testing only!
 // #define USE_CONNLABELS
 
+#if !defined(USE_CONNLABELS) && !defined(USE_NF_CONNTRACK_DESTROY_HOOK) && defined(CONFIG_NF_CONNTRACK_CUSTOM) && CONFIG_NF_CONNTRACK_CUSTOM > 0
+#define NF_CT_CUSTOM
+#else
+#ifndef USE_NF_CONNTRACK_DESTROY_HOOK
+#undef NF_CT_CUSTOM
 #include <net/netfilter/nf_conntrack_labels.h>
 #ifndef CONFIG_NF_CONNTRACK_LABELS
 #error NF_CONNTRACK_LABELS not defined
+#endif
+#endif
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,19,0)
@@ -174,6 +199,7 @@ MODULE_ALIAS("ipt_ndpi");
 MODULE_ALIAS("ipt_NDPI");
 
 #include "ndpi_debug.h"
+#include "ndpi_long_list.h"
 #include "ndpi_strcol.h"
 #include "ndpi_flow_info.h"
 #include "ndpi_main_netfilter.h"
@@ -231,11 +257,6 @@ struct ndpi_cb {
 	uint32_t	magic;
 };
 
-#define FLOW_NEW_TIMEOUT 2
-
-DEFINE_SPINLOCK(flow_new_lock);
-DEFINE_SPINLOCK(ext_label_lock);
-
 // static struct nf_ct_ext_ndpi dummy_struct1;
 // static struct flow_info dummy_struct2;
 
@@ -254,12 +275,8 @@ static inline unsigned int ct_proto_get_flow_nat(struct ndpi_cb *cb)
 }
 #define FLOW_NAT_START 1
 #define FLOW_NAT_END 2
-
 #define FLOW_FREE_NORM 0
 #define FLOW_FREE_FORCE 1
-#define FLOW_FREE_NONCT 2
-#define FLOW_FREE_EVENT 3
-
 static inline void ct_proto_set_flow_nat(struct ndpi_cb *cb,uint8_t v) {
 	unsigned long o,n;
 	do {
@@ -342,9 +359,6 @@ static unsigned long  ndpi_p_l4mismatch=0;
 static unsigned long  ndpi_p_l4mis_size=0;
 static unsigned long  ndpi_p_ndpi_match=0;
 static unsigned long  ndpi_p_free_magic=0;
-static unsigned long  ndpi_p_c_maxnewflow=0;
-static unsigned long  ndpi_p_c_newflow=0;
-static unsigned long  ndpi_p_c_reord=0;
 
 unsigned long  ndpi_btp_tm[20]={0,};
 
@@ -405,8 +419,8 @@ module_param_named(c_ndpi_skb_lin,	 ndpi_lskb, ulong, 0400);
 MODULE_PARM_DESC(c_ndpi_skb_lin,"Counter linear packets. [info]");
 module_param_named(c_ndpi,	 ndpi_p_ndpi, ulong, 0400);
 
-module_param_named(c_flow_created, ndpi_flow_c, ulong, 0400);
-MODULE_PARM_DESC(c_flow_created,"Counter of flows. [info]");
+module_param_named(flow_created, ndpi_flow_c, ulong, 0400);
+MODULE_PARM_DESC(flow_created,"Counter of flows. [info]");
 
 module_param_named(bt_gc_count,  ndpi_bt_gc, ulong, 0400);
 
@@ -422,9 +436,6 @@ module_param_named(c_new_pkt,	 ndpi_p_c_new_pkt, ulong, 0400);
 module_param_named(c_cached,	 ndpi_p_cached,  ulong, 0400);
 module_param_named(c_end_maxpkt, ndpi_p_c_end_max,  ulong, 0400);
 module_param_named(c_end_fail,	 ndpi_p_c_end_fail,  ulong, 0400);
-module_param_named(c_newflowmax, ndpi_p_c_maxnewflow,  ulong, 0400);
-module_param_named(c_newflow,    ndpi_p_c_newflow,  ulong, 0400);
-module_param_named(c_reorder,    ndpi_p_c_reord,  ulong, 0400);
 
 module_param_named(c_l4mismatch,   ndpi_p_l4mismatch,  ulong, 0400);
 module_param_named(c_l4mis_size,   ndpi_p_l4mis_size, ulong, 0400);
@@ -459,14 +470,10 @@ unsigned long
 
 static int net_ns_id=0;
 static int ndpi_net_id;
-
 static inline struct ndpi_net *ndpi_pernet(struct net *net)
 {
 	        return net_generic(net, ndpi_net_id);
 }
-
-static void ndpi_nf_ct_event_onoff(struct net *net,int enable);
-int delete_unconfirmed_flows(struct ndpi_net *n, int force);
 
 /* detection */
 
@@ -545,24 +552,36 @@ static void fill_prefix_any(ndpi_prefix_t *p, union nf_inet_addr const *ip,int f
 #endif
 }
 
+#ifdef NF_CT_CUSTOM
+static inline void *nf_ct_ext_add_ndpi(struct nf_conn * ct)
+{
+  #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,12,0)
+	return nf_ct_ext_add(ct,nf_ct_ext_id_ndpi,GFP_ATOMIC);
+  #elif LINUX_VERSION_CODE >= KERNEL_VERSION(3,10,0)
+	return __nf_ct_ext_add_length(ct,nf_ct_ext_id_ndpi,
+		sizeof(struct nf_ct_ext_ndpi),GFP_ATOMIC);
+  #else
+	return __nf_ct_ext_add(ct,nf_ct_ext_id_ndpi,GFP_ATOMIC);
+  #endif
+}
+#endif
+
 static inline struct nf_ct_ext_ndpi *nf_ct_get_ext_ndpi(struct nf_ct_ext_labels *ext_l, unsigned short magic_ct) {
-	struct nf_ct_ext_ndpi *ct_ndpi = NULL;
+	if(!ext_l) COUNTER(ndpi_p_ct_nolabel);
+	  else
+	    if(ext_l->magic != 0 && ext_l->magic != magic_ct)
+		COUNTER(ndpi_p_free_magic);
+	return ext_l && ext_l->magic == magic_ct ? ext_l->ndpi_ext:NULL;
+}
 
-	spin_lock_bh(&ext_label_lock);
-	do {
-		if(!ext_l) {
-			COUNTER(ndpi_p_ct_nolabel);
-			break;
-		}
-		if(ext_l->magic != magic_ct) {
-			COUNTER(ndpi_p_free_magic);
-			break;
-		}
-		ct_ndpi = ext_l->ndpi_ext;
-	} while(0);
-	if(!ct_ndpi) spin_unlock_bh(&ext_label_lock);
-
-	return ct_ndpi;
+static inline struct nf_ct_ext_ndpi *nf_ct_ext_find_ndpi(const struct nf_conn * ct, unsigned short magic_ct)
+{
+#if   LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+	struct nf_ct_ext_labels *l = (struct nf_ct_ext_labels *)nf_ct_ext_find(ct,nf_ct_ext_id_ndpi);
+#else /* < 5.19 */
+	struct nf_ct_ext_labels *l = (struct nf_ct_ext_labels *)__nf_ct_ext_find(ct,nf_ct_ext_id_ndpi);
+#endif
+	return nf_ct_get_ext_ndpi(l, magic_ct);
 }
 
 static inline struct nf_ct_ext_labels *nf_ct_ext_find_label(const struct nf_conn * ct)
@@ -574,48 +593,23 @@ static inline struct nf_ct_ext_labels *nf_ct_ext_find_label(const struct nf_conn
 #endif
 }
 
-static inline struct nf_ct_ext_ndpi *nf_ct_ext_find_ndpi(const struct nf_conn * ct, unsigned short magic_ct)
-{
-	return nf_ct_get_ext_ndpi(nf_ct_ext_find_label(ct), magic_ct);
-}
-
 static void ndpi_init_ct_struct(struct ndpi_net *n,
 		struct nf_ct_ext_ndpi *ct_ndpi,
 		uint8_t l4_proto, struct nf_conn * ct,
 		int is_ipv6, uint32_t s_time) {
 
-	size_t addr_size = is_ipv6 ? 16:4;
+	//size_t addr_size = is_ipv6 ? 16:4;
 	const struct nf_conntrack_tuple *tuple;
 
 	spin_lock_init(&ct_ndpi->lock);
-	INIT_LIST_HEAD(&ct_ndpi->list);
-
 	ct_ndpi->l4_proto = l4_proto;
 	if(is_ipv6)
 		set_ipv6(ct_ndpi);
 
-	if(_DBG_TRACE_CT) {
-		char ct_buf[96];
-		pr_info("NEW       ct_ndpi %8p ct %8p %s\n",(void*)ct_ndpi, (void *)ct,
-			ct_info(ct,ct_buf,sizeof(ct_buf),IP_CT_DIR_ORIGINAL));
-	}
 	if(!ndpi_enable_flow) return;
 
-	tuple = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
-
-	memcpy(&ct_ndpi->flinfo.ip_s, &tuple->src.u3,addr_size);
-	memcpy(&ct_ndpi->flinfo.ip_d, &tuple->dst.u3,addr_size);
-	if(l4_proto == IPPROTO_TCP || l4_proto == IPPROTO_UDP ||
-	   l4_proto == IPPROTO_UDPLITE || l4_proto == IPPROTO_SCTP) {
-		ct_ndpi->flinfo.sport = tuple->src.u.tcp.port;
-		ct_ndpi->flinfo.dport = tuple->dst.u.tcp.port;
-	}
-	if(l4_proto == IPPROTO_ICMP && (
-		tuple->dst.u.icmp.type == ICMP_ECHO ||
-		tuple->dst.u.icmp.type == ICMP_ECHOREPLY)) {
-		ct_ndpi->flinfo.sport = (tuple->dst.u.icmp.type << 8) | tuple->dst.u.icmp.code;
-		ct_ndpi->flinfo.dport = tuple->src.u.icmp.id;
-	}
+	tuple = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+	memcpy(&ct_ndpi->flinfo.tuple, tuple, sizeof(ct_ndpi->flinfo.tuple));
 
 	ct_ndpi->flinfo.time_start = s_time;
 }
@@ -625,26 +619,28 @@ static void ndpi_nat_detect(struct nf_ct_ext_ndpi *ct_ndpi, struct nf_conn * ct)
 	size_t addr_size = test_ipv6(ct_ndpi) ? 16:4;
 	const uint8_t l4_proto = ct_ndpi->l4_proto;
 	int ns_ip,nd_ip,ns_port=0,nd_port=0;
-	const struct nf_conntrack_tuple *tuple;
+	const struct nf_conntrack_tuple *tuple_o,*tuple_r;
 
-	tuple = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
-	ns_ip = memcmp(&ct_ndpi->flinfo.ip_d, &tuple->src.u3,addr_size);
-	nd_ip = memcmp(&ct_ndpi->flinfo.ip_s, &tuple->dst.u3,addr_size);
+	tuple_o = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+	tuple_r = nf_ct_tuple(ct, IP_CT_DIR_REPLY);
+
+	ns_ip = memcmp(&tuple_o->dst.u3, &tuple_r->src.u3,addr_size);
+	nd_ip = memcmp(&tuple_o->src.u3, &tuple_r->dst.u3,addr_size);
 	if(l4_proto == IPPROTO_TCP || l4_proto == IPPROTO_UDP ||
 	   l4_proto == IPPROTO_UDPLITE) {
-		ns_port = ct_ndpi->flinfo.dport != tuple->src.u.tcp.port;
-		nd_port = ct_ndpi->flinfo.sport != tuple->dst.u.tcp.port;
+		ns_port = tuple_o->dst.u.tcp.port != tuple_r->src.u.tcp.port;
+		nd_port = tuple_o->src.u.tcp.port != tuple_r->dst.u.tcp.port;
 	}
 	if(!test_ipv6(ct_ndpi)) {
 	    if(ns_ip || ns_port) {
 		set_dnat(ct_ndpi);
-		memcpy(&ct_ndpi->flinfo.ip_dnat, &tuple->src.u3,addr_size);
-		ct_ndpi->flinfo.dport_nat = tuple->src.u.tcp.port;
+		memcpy(&ct_ndpi->flinfo.ip_dnat, &tuple_r->src.u3,addr_size);
+		ct_ndpi->flinfo.dport_nat = tuple_r->src.u.tcp.port;
 	    }
 	    if(nd_ip || nd_port) {
 		set_snat(ct_ndpi);
-		memcpy(&ct_ndpi->flinfo.ip_snat, &tuple->dst.u3,addr_size);
-		ct_ndpi->flinfo.sport_nat = tuple->dst.u.tcp.port;
+		memcpy(&ct_ndpi->flinfo.ip_snat, &tuple_r->dst.u3,addr_size);
+		ct_ndpi->flinfo.sport_nat = tuple_r->dst.u.tcp.port;
 	    }
 	}
 	if(_DBG_TRACE_NAT)
@@ -652,7 +648,7 @@ static void ndpi_nat_detect(struct nf_ct_ext_ndpi *ct_ndpi, struct nf_conn * ct)
 }
 
 static inline void ndpi_ct_counters_add(struct nf_ct_ext_ndpi *ct_ndpi,
-		size_t npkt, size_t len, int dir, uint32_t m_time) {
+		size_t npkt, size_t len,int dir, uint32_t m_time) {
 
 	ct_ndpi->flinfo.b[dir] += len;
 	ct_ndpi->flinfo.p[dir] += npkt;
@@ -660,7 +656,7 @@ static inline void ndpi_ct_counters_add(struct nf_ct_ext_ndpi *ct_ndpi,
 	set_flow_info(ct_ndpi);
 	if(_DBG_TRACE_CNT)
 		pr_info("ndpi: ct_ndpi %8p counter pkt %zu bytes %zu %s\n",
-				ct_ndpi,npkt,len, dir ? "REV":"DIR");
+				ct_ndpi,npkt,len,dir ? "REV":"DIR");
 }
 
 
@@ -687,70 +683,46 @@ static inline void ndpi_free_ct_proto(struct nf_ct_ext_ndpi *ct_ndpi) {
         if(ptr)
                 kfree(ptr);
 }
-
-static const char *rm_flag2str[]= { "NORM", "FORCE", "NONCT", "EVENT" };
-
-static const char *rm_flag2a(int flags) {
-	if(flags >= FLOW_FREE_NORM && flags >= FLOW_FREE_EVENT )
-		return rm_flag2str[flags];
-	return "UNKNOWN";
-}
-
 static void
 ct_ndpi_free_flow (struct ndpi_net *n,
 		struct nf_ct_ext_labels *ext_l,
 		struct nf_ct_ext_ndpi *ct_ndpi,
-		int flags, struct nf_conn * ct)
+		int force, struct nf_conn * ct)
 {
 	int delete = 0,x_flow=0,x_info=0,x_ndpiflow=0;
 
-	// spin_lock_bh(&ext_label_lock);
-	WRITE_ONCE(ext_l->magic, 0);
-	WRITE_ONCE(ext_l->ndpi_ext, NULL);
-	spin_unlock_bh(&ext_label_lock);
+	if(xchg(&ext_l->magic, 0) != n->magic_ct)
+		COUNTER(ndpi_p_free_magic);
+	(void *)xchg(&ext_l->ndpi_ext, NULL);
 	smp_wmb();
-	spin_lock_bh(&ct_ndpi->lock);
-	if(flags == FLOW_FREE_EVENT)
-		ct_ndpi->confirm = 1;
-	if(!test_for_delete(ct_ndpi)) {
-	    x_ndpiflow = ct_ndpi->flow != NULL;
-	    ndpi_free_ct_flow(ct_ndpi);
-	    if(test_flow_yes(ct_ndpi)) { // in list flow_dump
-		x_flow  = 1;
-		x_info = flow_have_info(ct_ndpi);
-		if(flags == FLOW_FREE_FORCE || !x_info) {
-		    ndpi_free_ct_proto(ct_ndpi);
-		    clear_flow_info(ct_ndpi);
-		}
-		set_for_delete(ct_ndpi);
-		atomic_inc(&n->acc_rem);
-		if(_DBG_TRACE_CT_NC)
-			pr_info("%s: for del ct_ndpi %8p %d\n",__func__,ct_ndpi,flags);
-	    } else { // ct_ndpi not in flow_dump and not in flow_new
-		delete = 1;
-		ndpi_free_ct_proto(ct_ndpi);
+	spin_lock_bh(&ct_ndpi->lock); // FIXME: unneeded ?
+	x_ndpiflow = ct_ndpi->flow != NULL;
+	ndpi_free_ct_flow(ct_ndpi);
+	if(test_flow_yes(ct_ndpi)) {
+	    x_flow  = 1;
+	    x_info = flow_have_info(ct_ndpi);
+	    if(force == FLOW_FREE_FORCE || !flow_have_info(ct_ndpi)) {
+	    	ndpi_free_ct_proto(ct_ndpi);
+	    	clear_flow_info(ct_ndpi);
 	    }
-	}
-	if(!list_deleted(&ct_ndpi->list)) {
-	     spin_lock_bh(&flow_new_lock);
-	     list_del(&ct_ndpi->list);
-	     spin_unlock_bh(&flow_new_lock);
-	     COUNTER_D(ndpi_p_c_newflow);
-	}
+	    set_for_delete(ct_ndpi);
+	    atomic_inc(&n->acc_rem);
+	} else
+	    delete = 1;
+	spin_unlock_bh(&ct_ndpi->lock); // FIXME
 
-	spin_unlock_bh(&ct_ndpi->lock);
-
-	if(delete)
+	if(delete) {
+	    	ndpi_free_ct_proto(ct_ndpi);
 		kmem_cache_free (ct_info_cache, ct_ndpi);
-
+	}
 	if(_DBG_TRACE_FLOW_MEM)
-	   pr_info("ndpi:%s free_flow ct %8p ct_ndpi %8p %s%s%s%s %s\n",
+	   pr_info("ndpi:%s free_flow ct %8p ct_ndpi %8p %s%s%s%s%s\n",
 			n->ns_name,ct,ct_ndpi,
 			x_ndpiflow ? " ndpi_flow":"",
 			x_flow ? " flow_yes":"",
 			x_info ? " info":"",
 			delete ? " delete":"",
-			rm_flag2a(flags));
+			force == FLOW_FREE_FORCE ? " force":"");
 }
 
 /* free ndpi info on ndpi_net_exit() */
@@ -758,15 +730,26 @@ static int
 ndpi_cleanup_flow (struct nf_conn * ct,void *data) {
 	struct nf_ct_ext_labels *ext_l = nf_ct_ext_find_label(ct);
 	struct ndpi_net *n = (struct ndpi_net *)data;
-
 	struct nf_ct_ext_ndpi *ct_ndpi = nf_ct_get_ext_ndpi(ext_l, n->magic_ct);
 
-	if(ct_ndpi)
-		ct_ndpi_free_flow(n,ext_l,ct_ndpi,FLOW_FREE_FORCE,ct);
+	if(!ct_ndpi) return 1;
+
+	ct_ndpi_free_flow(n,ext_l,ct_ndpi,FLOW_FREE_FORCE,ct);
 
 	return 1;
 }
 
+static void
+nf_ndpi_free_flow (struct nf_conn * ct)
+{
+	struct nf_ct_ext_labels *ext_l = nf_ct_ext_find_label(ct);
+	struct ndpi_net *n = ndpi_pernet(nf_ct_net(ct));
+	struct nf_ct_ext_ndpi *ct_ndpi = nf_ct_get_ext_ndpi(ext_l, n->magic_ct);
+
+	if(ct_ndpi) {
+	    ct_ndpi_free_flow(n,ext_l,ct_ndpi,FLOW_FREE_NORM,ct);
+	}
+}
 
 /* must be locked ct_ndpi->lock */
 static struct ndpi_flow_struct *
@@ -880,7 +863,6 @@ ndpi_enable_protocols (struct ndpi_net *n)
         spin_unlock_bh (&n->ipq_lock);
 	return 1;
 }
-
 
 static int check_known_ip_service( struct ndpi_net *n,int family,
 		union nf_inet_addr const *ipaddr, uint16_t port, uint8_t protocol,int *l_conf) {
@@ -1118,7 +1100,7 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
 	  is_ndpi_proto(ct_ndpi,NDPI_PROTOCOL_QUIC))) return;
     {
 	char buf[512];
-	size_t l = 0;
+	size_t l = 0, ja4c = 0, ja5c = 0, tlsfp = 0, tlsv = 0;
 
        	if(_DBG_TRACE_TLS) 
 		pr_info("%s: TLS hello_processed %d, cert_processed %d, extra_packets %d\n",__func__,
@@ -1131,32 +1113,32 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
 		(flow->core.tls_quic.certificate_processed || !flow->core.extra_packets_func))
 		set_tlsdone(ct_ndpi);
 
-	if(!ct_ndpi->ja4c && flow->metadata.protos.tls_quic.ja4_client[0]) {
-	    ct_ndpi->ja4c = l+1;
+	if(flow->metadata.protos.tls_quic.ja4_client[0]) {
+	    ja4c = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%s",
 			  flow->metadata.protos.tls_quic.ja4_client);
 	    buf[l++] = 0;
 	}
-	if(!ct_ndpi->ja5c && flow->metadata.protos.tls_quic.tlsfp_client[0]) {
-	    ct_ndpi->ja5c = l+1;
+	if(flow->metadata.protos.tls_quic.tlsfp_client[0]) {
+	    ja5c = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%s",
 			  flow->metadata.protos.tls_quic.tlsfp_client);
 	    buf[l++] = 0;
 	}
-	if(!ct_ndpi->tlsfp && flow->metadata.protos.tls_quic.fingerprint_set) {
+	if(flow->metadata.protos.tls_quic.fingerprint_set) {
 	    uint32_t * sha1 = (uint32_t *)flow->metadata.protos.tls_quic.sha1_certificate_fingerprint;
-	    ct_ndpi->tlsfp = l+1;
+	    tlsfp = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%08X%08X%08X%08X%08X",
 			  htonl(sha1[0]),htonl(sha1[1]),htonl(sha1[2]),htonl(sha1[3]),htonl(sha1[4]));
 	    buf[l++] = 0;
 	}
-	if(!ct_ndpi->tlsv && flow->metadata.protos.tls_quic.ssl_version) {
+	if(flow->metadata.protos.tls_quic.ssl_version) {
 	    char buf_ver[18];
 	    u_int8_t known_tls = 0;
 	    char *r = ndpi_ssl_version2str(buf_ver, sizeof(buf_ver)-1,
 				    flow->metadata.protos.tls_quic.ssl_version, &known_tls);
 	    for(;*r;r++) if(*r == ' ') *r = '_';
-	    ct_ndpi->tlsv = l+1;
+	    tlsv = l+1;
 	    l += snprintf(&buf[l],sizeof(buf)-1-l,"%s",buf_ver);
 	    buf[l++] = 0;
 	}
@@ -1171,7 +1153,7 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
        	if(_DBG_TRACE_TLS)
 		pr_info("%s: TLS %s\n",__func__,
 				test_tlsdone(ct_ndpi) ? "done":"in process");
-	if(l != 0) {
+	if(l != 0 && ( ja4c != ct_ndpi->ja4c || ja5c != ct_ndpi->ja5c || tlsfp != ct_ndpi->tlsfp || tlsv != ct_ndpi->tlsv)) {
 	    char *new_flow_opt;
 	    buf[l++] = 0;
 	    new_flow_opt = kmalloc( l, GFP_ATOMIC);
@@ -1180,9 +1162,23 @@ static void ndpi_host_info(struct nf_ct_ext_ndpi *ct_ndpi) {
 		    kfree(ct_ndpi->flow_opt);
 		ct_ndpi->flow_opt = new_flow_opt;
 	        memcpy(ct_ndpi->flow_opt,buf,l);
+		ct_ndpi->ja4c  = ja4c;
+		ct_ndpi->ja5c  = ja5c;
+		ct_ndpi->tlsfp = tlsfp;
+		ct_ndpi->tlsv  = tlsv;
 	    }
 	}
     }
+    if(_DBG_TRACE_JA4)
+ 	    pr_info("%s: TLS ja4c %d:%s, %d:ja5c %s, %d:tlsfp %s, %d:tlsv %s\n",
+		__func__,
+		ct_ndpi->ja4c,  ct_ndpi->ja4c  ? ct_ndpi->flow_opt+ct_ndpi->ja4c-1 : "",
+		ct_ndpi->ja5c,  ct_ndpi->ja5c  ? ct_ndpi->flow_opt+ct_ndpi->ja5c-1 : "",
+		ct_ndpi->tlsfp, ct_ndpi->tlsfp ? ct_ndpi->flow_opt+ct_ndpi->tlsfp-1 : "",
+		ct_ndpi->tlsv,  ct_ndpi->tlsv  ? ct_ndpi->flow_opt+ct_ndpi->tlsv-1  : "");
+    if(_DBG_TRACE_TLS)
+		pr_info("%s: TLS %s\n",__func__,
+				test_tlsdone(ct_ndpi) ? "done":"in process");
 }
 
 static bool ndpi_host_match( const struct xt_ndpi_mtinfo *info,
@@ -1444,35 +1440,32 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 	ct_dir = CTINFO2DIR(ctinfo) != IP_CT_DIR_ORIGINAL;
 	{
 	    struct nf_ct_ext_labels *ct_label = nf_ct_ext_find_label(ct);
-	    spin_lock_bh(&ext_label_lock);
             if (info->untracked) {
                     untracked = !ct_label || !ct_label->magic || ct_label->magic != n->magic_ct;
-		    spin_unlock_bh(&ext_label_lock);
                     break;
             }
+#ifdef NF_CT_CUSTOM
+	    if(!ct_label) {
+		if(nf_ct_is_confirmed(ct)) {
+			COUNTER(ndpi_p_ct_confirm);
+			break;
+		}
+		ct_label = nf_ct_ext_add_ndpi(ct);
+		if(ct_label)
+			ct_label->magic = 0;
+	    }
+#endif
 	    if(ct_label) {
 		if(!ct_label->magic) {
 			ct_ndpi = kmem_cache_zalloc (ct_info_cache, GFP_ATOMIC);
 			if(ct_ndpi) {
+				(void *)xchg(&ct_label->ndpi_ext, ct_ndpi);
+				(void)xchg(&ct_label->magic, n->magic_ct);
 	    			ct_create = true;
-				if(_DBG_TRACE_CT_NC)
-					pr_info("%s: ADD new %8p\n",__func__,ct_ndpi);
 				ndpi_init_ct_struct(n,ct_ndpi,l4_proto,ct,is_ipv6,tm.tv_sec);
 				ct_ndpi->flinfo.ifidx = get_in_if(xt_in(par));
 				ct_ndpi->flinfo.ofidx = get_in_if(xt_out(par));
-
-				WRITE_ONCE(ct_label->ndpi_ext, ct_ndpi);
-				WRITE_ONCE(ct_label->magic, n->magic_ct);
-				smp_wmb();
-
-				spin_lock_bh(&flow_new_lock);
-				list_add(&ct_ndpi->list,&n->flow_new);
-				spin_unlock_bh(&flow_new_lock);
-				COUNTER(ndpi_p_c_newflow);
-				if(ndpi_p_c_newflow > ndpi_p_c_maxnewflow)
-					ndpi_p_c_maxnewflow = ndpi_p_c_newflow;
-
-			}			
+			}
 		} else {
 			if(ct_label->magic == n->magic_ct)
 				ct_ndpi = ct_label->ndpi_ext;
@@ -1481,7 +1474,6 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 		}
 	    } else
 		COUNTER(ndpi_p_ct_nolabel);
-	    spin_unlock_bh(&ext_label_lock);
 	}
 
 	if(!ct_ndpi) {
@@ -1505,10 +1497,10 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 
 	barrier();
 	spin_lock_bh (&ct_ndpi->lock);
-	if(test_for_delete(ct_ndpi)) {
-		proto.proto.app_protocol = NDPI_PROCESS_ERROR;
-		break;
-	}
+
+	if(ndpi_enable_flow && new_packet)
+		ndpi_ct_counters_add(ct_ndpi,1,skb->len, 
+				CTINFO2DIR(ctinfo) != IP_CT_DIR_ORIGINAL ? 1:0, tm.tv_sec);
 
 #if defined(CONFIG_NF_CONNTRACK_MARK)
 	if(ct->mark && ct->mark != ct_ndpi->flinfo.connmark)
@@ -1579,11 +1571,6 @@ ndpi_mt(const struct sk_buff *skb, struct xt_action_param *par)
 		break;
 	}
 #endif
-	if(ndpi_enable_flow && new_packet)
-		ndpi_ct_counters_add(ct_ndpi,1,skb->len, 
-				CTINFO2DIR(ctinfo) != IP_CT_DIR_ORIGINAL ? 1:0,
-				tm.tv_sec);
-
 	if( ct_ndpi->flow || ct_create) {
 		struct ndpi_flow_struct *flow = NULL;
 		if (skb_is_nonlinear(skb)) {
@@ -1981,6 +1968,47 @@ struct ndpi_net *n = ndpi_pernet(par->net);
 	atomic64_dec_return(&n->protocols_cnt[0]);
 }
 
+#ifdef NF_CT_CUSTOM
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,8,0)
+
+char *ndpi_proto_to_str(char *buf,size_t size,ndpi_protocol *p,ndpi_mod_str_t *ndpi_str)
+{
+const char *t_app,*t_mast;
+buf[0] = '\0';
+t_app = ndpi_get_proto_by_id(ndpi_str,p->proto.app_protocol);
+t_mast= ndpi_get_proto_by_id(ndpi_str,p->proto.master_protocol);
+if(p->proto.app_protocol && t_app)
+	strncpy(buf,t_app,size);
+if(p->proto.master_protocol && t_mast) {
+	strncat(buf,",",size);
+	strncat(buf,t_mast,size);
+}
+return buf;
+}
+static unsigned int seq_print_ndpi(struct seq_file *s,
+					  const struct nf_conn *ct,
+					  int dir)
+{
+
+       struct nf_ct_ext_ndpi *ct_ndpi;
+       char res_str[64];
+       ndpi_mod_str_t *ndpi_str;
+       if(dir != IP_CT_DIR_REPLY) return 0;
+
+       ct_ndpi = nf_ct_ext_find_ndpi(ct);
+       ndpi_str = ndpi_pernet(nf_ct_net(ct))->ndpi_struct;
+       if(ct_ndpi && (ct_ndpi->proto.app_protocol || ct_ndpi->proto.master_protocol))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,3,0)
+	    seq_printf(s,"ndpi=%s ",ndpi_proto_to_str(res_str,sizeof(res_str),&ct_ndpi->proto,ndpi_str));
+#else
+	    return seq_printf(s,"ndpi=%s ",
+			    ndpi_proto_to_str(res_str,sizeof(res_str),&ct_ndpi->proto,ndpi_str));
+#endif
+       return 0;
+}
+#endif
+#endif
 
 static u_int32_t ndpi_proto_markmask(struct ndpi_net *n, u_int32_t var,
 		const ndpi_protocol *proto, int mode, const struct xt_ndpi_tginfo *info)
@@ -2065,7 +2093,6 @@ ndpi_tg(struct sk_buff *skb, const struct xt_action_param *par)
 		struct nf_ct_ext_ndpi *ct_ndpi;
 		char ct_buf[128];
 		int ct_dir;
-		bool flow_add = false, nat_start = false;
 
 //		if(ct_proto_get_flow_nat(c_proto)) break;
 		ct = nf_ct_get (skb, &ctinfo);
@@ -2080,31 +2107,32 @@ ndpi_tg(struct sk_buff *skb, const struct xt_action_param *par)
 		if(_DBG_TRACE_PKT)
 		    packet_trace(skb,ct,ct_ndpi,ct_dir,"target       pkt",NULL);
 		if(!ct_ndpi) break;
-		spin_unlock_bh(&ext_label_lock);
+		{
+		    bool flow_add = false, nat_start = false;
 
-		spin_lock_bh (&ct_ndpi->lock);
-		if(!test_for_delete(ct_ndpi)) {
-		    if(!test_nat_done(ct_ndpi) &&
-		       !ct_proto_get_flow_nat(c_proto)) {
-			    ct_proto_set_flow_nat(c_proto,FLOW_NAT_START);
-		   	    nat_start = true;
+		    spin_lock_bh (&ct_ndpi->lock);
+		    if(!test_nat_done(ct_ndpi) &&  // atomic
+		       !ct_proto_get_flow_nat(c_proto)) { // atomic
+			    ct_proto_set_flow_nat(c_proto,FLOW_NAT_START); // atomic
+			    nat_start = true;
 		    }
-		    if(!test_flow_yes(ct_ndpi)) {
-			set_flow_yes(ct_ndpi);
-			atomic_inc(&n->acc_work);
-			flow_add = true;
+		    flow_add = test_flow_yes(ct_ndpi);
+		    if(!flow_add) {
+			    if(!long_list_insert(&n->flow_dump,ct_ndpi)) {
+				    set_flow_yes(ct_ndpi);
+				    atomic_inc(&n->acc_work);
+			    } else {
+				    flow_add = 1;
+				    pr_info("target: long_list_insert failed\n");
+			    }
 		    }
-		}
-		spin_unlock_bh (&ct_ndpi->lock);
+		    spin_unlock_bh (&ct_ndpi->lock);
 
-		if(flow_add)
-		    long_list_insert(&n->flow_dump,ct_ndpi);
-
-		if(_DBG_TRACE_TG3 || _DBG_TRACE_NAT) {
-		    pr_info("target START ct_ndpi %8p ct %8p %s%s%s\n",
-		    	(void *)ct_ndpi, (void *)ct, ct_info(ct,ct_buf,sizeof(ct_buf),
-		    		CTINFO2DIR(ctinfo) != IP_CT_DIR_ORIGINAL),
-		    	flow_add ? " flow_add":"", nat_start ? " nat_start":"");
+		    if(_DBG_TRACE_TG3 || _DBG_TRACE_NAT)
+			pr_info("target START ct_ndpi %8p ct %8p %s%s%s\n",
+				(void *)ct_ndpi, (void *)ct, ct_info(ct,ct_buf,sizeof(ct_buf),
+					CTINFO2DIR(ctinfo) != IP_CT_DIR_ORIGINAL),
+				!flow_add ? " flow_add":"", nat_start ? " nat_start":"");
 		}
 	    } while(0);
 	}
@@ -2221,7 +2249,6 @@ static unsigned int ndpi_nat_do_chain(void *priv,
 	ct_dir = CTINFO2DIR(ctinfo) != IP_CT_DIR_ORIGINAL;
 	ct_ndpi = nf_ct_ext_find_ndpi(ct, n->magic_ct);
 	if( !ct_ndpi ) break;
-	spin_unlock_bh(&ext_label_lock);
 	spin_lock_bh (&ct_ndpi->lock);
 	if(!test_nat_done(ct_ndpi)) {
 		nat_info = "check";
@@ -2275,8 +2302,6 @@ static struct xt_target ndpi_tg_reg __read_mostly = {
         .targetsize     = sizeof(struct xt_ndpi_tginfo),
         .me             = THIS_MODULE,
 };
-
-static unsigned long int flow_new_gc = 0;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
 static void bt_port_gc(struct timer_list *t) {
@@ -2356,12 +2381,6 @@ static void bt_port_gc(unsigned long data) {
 		    n->acc_gc = jiffies + add_time;
 	    }
 	}
-	if(!flow_new_gc || time_after(jiffies,flow_new_gc)) {
-		flow_new_gc = jiffies + HZ + 1;
-		if(atomic_read(&n->ndpi_ready)) {
-			delete_unconfirmed_flows(n,0);
-		}
-	}
 	en_j = READ_ONCE(jiffies);
 	barrier();
 
@@ -2405,74 +2424,6 @@ static int ninfo_proc_close(struct inode *inode, struct file *file)
         return 0;
 }
 
-
-int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
-	struct nf_ct_ext_ndpi *ct_ndpi,*next;
-	struct timespec64 tm;
-	
-	int i1 = 0, i2 = 0, i3 = 0, del = 0;
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,18,0)
-        ktime_get_real_ts64(&tm);
-#else
-        ktime_get_coarse_real_ts64(&tm);
-#endif
-	tm.tv_sec -= FLOW_NEW_TIMEOUT;
-
-	if(!spin_trylock_bh(&flow_new_lock)) return 1;
-	next = NULL;
-	for( ct_ndpi = list_first_entry_or_null(&n->flow_new, struct nf_ct_ext_ndpi,list);
-			ct_ndpi;
-			ct_ndpi = next ) {
-	    next = list_is_last(&ct_ndpi->list,&n->flow_new) ? NULL : list_next_entry(ct_ndpi,list);
-		
-	    i3++;
-	    if(spin_trylock_bh(&ct_ndpi->lock)) {
-		del = force || ct_ndpi->flinfo.time_start < tm.tv_sec;
-		if(_DBG_TRACE_CT_NC) {
-			pr_info(" %-7s  ct_ndpi %8p\n",del ? "Delete":"Skip", (void *)ct_ndpi);
-			print_ct_ndpi(ct_ndpi);
-		}
-
-		if(del) {
-			ct_ndpi->unconfirm = 1;
-			if(!list_deleted(&ct_ndpi->list)) {
-				list_del(&ct_ndpi->list);
-				COUNTER_D(ndpi_p_c_newflow);
-			} else pr_info("%s: BUG! list DELETED %8p\n",__func__,ct_ndpi);
-
-			i2++;
-			if(!test_for_delete(ct_ndpi)) {
-			    if(test_flow_yes(ct_ndpi)) {
-				ndpi_free_ct_flow(ct_ndpi);
-				if(force || !flow_have_info(ct_ndpi))
-					ndpi_free_ct_proto(ct_ndpi);
-				set_for_delete(ct_ndpi);
-				atomic_inc(&n->acc_rem);
-				if(_DBG_TRACE_CT_NC)
-					pr_info("%s: for del ct_ndpi %8p\n",__func__,ct_ndpi);
-				del = 0;
-			    } else {
-				ndpi_free_ct_proto(ct_ndpi);
-				ndpi_free_ct_flow(ct_ndpi);
-			    }
-			}
-		}
-		spin_unlock_bh(&ct_ndpi->lock);
-		if(del)
-			kmem_cache_free (ct_info_cache, ct_ndpi);
-	    } else {
-		i1++;
-	    }
-	}
-	spin_unlock_bh(&flow_new_lock);
-	if(flow_read_debug)
-	    if((i1 ||i2 || _DBG_TRACE_CT_NC) && ndpi_p_c_newflow)
-		pr_info("%s:%s lock %d del %d total %d/%d\n",
-			__func__,n->ns_name,i1, i2, i3, (int)ndpi_p_c_newflow);
-	return i1;
-}
-
 /*
  * all:
  *  1 - delete only for_deleted if reader inactived.
@@ -2481,16 +2432,13 @@ int delete_unconfirmed_flows(struct ndpi_net *n, int force) {
  */
 
 int ndpi_delete_acct(struct ndpi_net *n,int all) {
-	struct nf_ct_ext_ndpi *ct_ndpi;
+	struct nf_ct_ext_ndpi *ct_ndpi,*next,*prev;
 	int i2 = 0, del,skip_del;
-	struct timespec64 tm;
-	
+
 	if(!ndpi_enable_flow) return 0;
 
-	// reading flow
 	if(test_and_set_bit_lock(0,&n->rem_lock)) return -1;
 
-	// 1 - work , 0 - end
 	if(!atomic_read(&n->ndpi_ready)) all = 3;
 
 	skip_del = all != 2 ? 0 : n->acc_limit*3/4;
@@ -2498,58 +2446,30 @@ int ndpi_delete_acct(struct ndpi_net *n,int all) {
 	if(flow_read_debug) pr_info("%s:%s all=%d rem %d skip_del %d\n",
 			__func__,n->ns_name,all,atomic_read(&n->acc_rem),skip_del);
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,18,0)
-        ktime_get_real_ts64(&tm);
-#else
-        ktime_get_coarse_real_ts64(&tm);
-#endif
-	tm.tv_sec -= FLOW_NEW_TIMEOUT;
+	next = prev = NULL;
 
 	long_list_start(&n->flow_dump);
-
 	while((ct_ndpi = long_list_current(&n->flow_dump)) != NULL) {
 
 		if(!spin_trylock_bh(&ct_ndpi->lock)) {
-		    long_list_next(&n->flow_dump);
-		    continue;
+			// skip locked flow
+			long_list_next(&n->flow_dump);
+			continue;
 		}
-		if(_DBG_TRACE_FLOW) print_ct_ndpi(ct_ndpi);
-
 		del = 0;
 		switch(all) {
-		  case 1: del = test_for_delete(ct_ndpi);
-			  break;
-		  case 2: if(test_for_delete(ct_ndpi)) {
-			      if(test_flow_info(ct_ndpi) && skip_del > 0) skip_del--;
-				   else del = 1;
-		 	  }
-			  break;
-		  case 3: del = 1;
-		}
-		if(!test_for_delete(ct_ndpi)) {
-
-		  if(!list_deleted(&ct_ndpi->list)) {
-			if(ct_ndpi->flinfo.time_start < tm.tv_sec || all == 3) {
-				pr_info("%s: !list_deleted %8p\n",__func__,ct_ndpi);
+		case 1: del = test_for_delete(ct_ndpi);
+			break;
+		case 2: if(test_for_delete(ct_ndpi)) {
+			    if(test_flow_info(ct_ndpi) && skip_del > 0) skip_del--;
+				else del = 1;
 			}
-			del = 0;
-		  } else if(!ct_ndpi->confirm) {
-			if(ct_ndpi->flinfo.time_start < tm.tv_sec || all == 3) {
-				pr_info("%s: NOT CONFIRM %8p\n",__func__,ct_ndpi);
-			}
-			set_for_delete(ct_ndpi);
-	    		atomic_inc(&n->acc_rem);
-			del = 1;
-			if(_DBG_TRACE_CT_NC)
-				pr_info("%s: for del ct_ndpi %8p\n",__func__,ct_ndpi);
-		  }
-		} // test_for_delete
-		if(del && !list_deleted(&ct_ndpi->list)) {
-			del = 0;
-			pr_info("%s: !list_deleted not del %8p\n",__func__,ct_ndpi);
+			break;
+		case 3: del = 1;
 		}
-
 		if(del) {
+			ndpi_free_ct_flow(ct_ndpi);
+			ndpi_free_ct_proto(ct_ndpi);
 			if(all == 2 && test_flow_info(ct_ndpi)) {
 				// count lost info
 				atomic_add(ct_ndpi->flinfo.p[0]-ct_ndpi->flinfo.p[2],
@@ -2561,22 +2481,18 @@ int ndpi_delete_acct(struct ndpi_net *n,int all) {
 				atomic64_add(ct_ndpi->flinfo.b[1]-ct_ndpi->flinfo.b[3],
 						&n->acc_o_bytes_lost);
 			}
-			ndpi_free_ct_flow(ct_ndpi);
-			ndpi_free_ct_proto(ct_ndpi);
 		}
 		spin_unlock_bh(&ct_ndpi->lock);
 
 		if(del) {
 			long_list_delete_current(&n->flow_dump);
-			kmem_cache_free (ct_info_cache, ct_ndpi);
 			atomic_dec(&n->acc_work);
 			atomic_dec(&n->acc_rem);
+			kmem_cache_free (ct_info_cache, ct_ndpi);
 			i2++;
-			if(all < 3 && (atomic_read(&n->acc_rem) <= 0)) {
-				break;
-			}
-		}
-		long_list_next(&n->flow_dump);
+			if(all < 3 && (atomic_read(&n->acc_rem) <= 0)) break;
+		} else 
+			long_list_next(&n->flow_dump);
 	}
 
 	WRITE_ONCE(n->rem_lock,0);
@@ -2639,10 +2555,10 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
                               size_t count, loff_t *ppos)
 {
 	struct nf_ct_ext_ndpi *ct_ndpi;
-	struct timespec64 tm;
 	int p,del,r;
 	ssize_t sl=0;
 	loff_t st_pos;
+	struct a_list *llc = NULL;
 
 	if(!ndpi_enable_flow) return -EINVAL;
 
@@ -2658,19 +2574,19 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	}
 
 	if(*ppos == 0) {
-		delete_unconfirmed_flows(n,0);
 		long_list_start(&n->flow_dump);
-
+		
 		if(flow_read_debug)
-		  pr_info("%s:%s Start dump: CT total %d deleted %d\n",
-			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem));
-
+		  pr_info("%s:%s Start dump: CT total %d deleted %d, ll_blocks %d\n",
+			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem),
+				  n->flow_dump.allocated);
 		sl = n->acc_read_mode >= ACC_READ_BIN ?
 			ndpi_dump_start_rec(n->str_buf,NF_STR_LBUF,n->acc_open_time):
 			snprintf(n->str_buf,NF_STR_LBUF-1,"TIME %llu\n",n->acc_open_time);
 
 		n->str_buf_len = sl; n->str_buf_offs = 0;
 		r = nflow_put_str(n,buf,&p,&count,ppos);
+
 		if (r != 0) {
 			return r < 0 ? -EFAULT : p;
 		}
@@ -2688,49 +2604,31 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 
 			n->str_buf_len = sl; n->str_buf_offs = 0;
 			r = nflow_put_str(n,buf,&p,&count,ppos);
+
 			if (r != 0) {
 				return r < 0 ? -EFAULT : p;
 			}
 		}
 	}
 	st_pos = *ppos;
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(4,18,0)
-        ktime_get_real_ts64(&tm);
-#else
-        ktime_get_coarse_real_ts64(&tm);
-#endif
-	tm.tv_sec -= 2;
-
-	while(!n->acc_end && (ct_ndpi = long_list_current(&n->flow_dump)) != NULL) {
+	llc = NULL;
+	while(!n->acc_end) {
+                if(llc != n->flow_dump.curr) {
+                        long_list_current_may_merge(&n->flow_dump);
+                        llc = n->flow_dump.curr;
+                }
+                ct_ndpi = long_list_current(&n->flow_dump);
+                if(!ct_ndpi) break;
 
 		n->cnt_view++;
-
 		spin_lock_bh(&ct_ndpi->lock);
-
-		if(_DBG_TRACE_FLOW) print_ct_ndpi(ct_ndpi);
-
-		if(!test_for_delete(ct_ndpi)) {
-		  if(!list_deleted(&ct_ndpi->list)) {
-		    if( ct_ndpi->flinfo.time_start < tm.tv_sec) {
-		    	pr_info("%s: list NOT DELETED %8p\n",__func__,ct_ndpi);
-		    }
-		  } else if(!ct_ndpi->confirm) {
-		    if( ct_ndpi->flinfo.time_start < tm.tv_sec) {
-		    	pr_info("%s: NOT CF %8p\n",__func__,ct_ndpi);
-			if(!flow_have_info(ct_ndpi)) {
-			    set_for_delete(ct_ndpi);
-			    atomic_inc(&n->acc_rem);
-			}
-		    }
-		  }
+		if(0 && _DBG_TRACE_CT) {
+			pr_info("Dump ct_ndpi %8p\n",
+				(void *)ct_ndpi);
+			print_ct_ndpi(ct_ndpi);
 		}
 
 		del  = test_for_delete(ct_ndpi);
-		if(del && !list_deleted(&ct_ndpi->list)) {
-			del = 0;
-			pr_info("%s: !list_delete not del %8p\n",__func__,ct_ndpi);
-		}
 
 		n->str_buf_len = 0; n->str_buf_offs = 0;
 
@@ -2753,7 +2651,6 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 		if(sl && get_acc_mode(n) != ACC_READ_MONITOR)
 			ndpi_ct_counter_save(ct_ndpi);
 
-
 		if(del) {
 			ndpi_free_ct_flow(ct_ndpi);
 			ndpi_free_ct_proto(ct_ndpi);
@@ -2769,6 +2666,7 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 		} else {
 			long_list_next(&n->flow_dump);
 		}
+
 		if(sl) {
 			r = nflow_put_str(n,buf,&p,&count,ppos);
 			if(r != 0) {
@@ -2787,9 +2685,9 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 	if(!ct_ndpi ) {
 		n->acc_end = 1;
 		if(flow_read_debug)
-		  pr_info("%s:%s End   dump: CT total %d deleted %d; view %ld dumped %ld removed %ld\n",
+		  pr_info("%s:%s End   dump: CT total %d deleted %d; view %ld dumped %ld removed %ld, ll_blocks %d\n",
 			__func__, n->ns_name, atomic_read(&n->acc_work),atomic_read(&n->acc_rem),
-			n->cnt_view, n->cnt_out, n->cnt_del);
+			n->cnt_view, n->cnt_out, n->cnt_del, n->flow_dump.allocated);
 	} else {
 		if(p < 0) pr_info("%s:%s pos %7lld ERROR %d\n",
 				__func__, n->ns_name, st_pos, p);
@@ -2797,6 +2695,7 @@ ssize_t nflow_read(struct ndpi_net *n, char __user *buf,
 			pr_info("%s:%s pos %7lld view %ld dumped %ld deleted %ld\n",
 				__func__, n->ns_name, st_pos, n->cnt_view, n->cnt_out, n->cnt_del);
 	}
+
 	n->acc_gc = jiffies + n->acc_wait * HZ;
 
 	return p;
@@ -2902,57 +2801,9 @@ static struct nf_hook_ops nf_nat_ipv4_ops[] = {
 	}
 };
 
-static struct nf_ct_hook ndpi_nf_conntrack_hook;
-static const struct nf_ct_hook *ndpi_nf_conntrack_hook_old = NULL;;
-
-static void ndpi_nfct_destroy(struct nf_conntrack *nfct) {
-	struct nf_conn *ct = (struct nf_conn *)nfct;
-
-	struct net *net;
-	struct ndpi_net *n;
-	struct nf_ct_ext_labels *ext_l;
-	struct nf_ct_ext_ndpi *ct_ndpi;
-
-	net = nf_ct_net(ct);
-	n = ndpi_pernet(net);
-	ext_l = nf_ct_ext_find_label(ct);
-	ct_ndpi = nf_ct_get_ext_ndpi(ext_l, n->magic_ct); 
-	if(ct_ndpi) {
-		if(_DBG_TRACE_CT || _DBG_TRACE_CT_NC)
-			pr_info("%s: ct %8p\n",__func__,ct_ndpi);
-		ct_ndpi_free_flow(n,ext_l,ct_ndpi,FLOW_FREE_NONCT,ct);
-	}
-
-	ndpi_nf_conntrack_hook_old->destroy(nfct);
-}
-
-void set_nf_ct_hook_destroy(void) {
-	const struct nf_ct_hook __rcu *ct_hook;
-	rcu_read_lock();
-	ct_hook = rcu_dereference(nf_ct_hook);
-	if(ct_hook) {
-		memcpy((char *)&ndpi_nf_conntrack_hook,ct_hook,sizeof(struct nf_ct_hook));
-		ndpi_nf_conntrack_hook.destroy = ndpi_nfct_destroy;
-		ndpi_nf_conntrack_hook_old = ct_hook;
-		rcu_assign_pointer(nf_ct_hook,&ndpi_nf_conntrack_hook);
-	}
-	rcu_read_unlock();
-        synchronize_rcu();
-}
-
-void unset_nf_ct_hook_destroy(void) {
-	const struct nf_ct_hook *ct_hook = xchg(&ndpi_nf_conntrack_hook_old,NULL);
-	rcu_read_lock_bh();
-	if(ct_hook)
-		rcu_assign_pointer(nf_ct_hook,ct_hook);
-	rcu_read_unlock_bh();
-        synchronize_rcu();
-}
- 
 static void __net_exit ndpi_net_exit(struct net *net)
 {
 	struct ndpi_net *n;
-	int counter = 0;
 
 	n = ndpi_pernet(net);
 	if(_DBG_TRACE_NETNS)
@@ -2975,6 +2826,7 @@ static void __net_exit ndpi_net_exit(struct net *net)
 	timer_delete_sync(&n->gc);
 #endif
 
+#ifndef NF_CT_CUSTOM
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
 	net->ct.label_words = n->labels_word;
 #elif LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0)
@@ -2982,18 +2834,9 @@ static void __net_exit ndpi_net_exit(struct net *net)
 #else
 	atomic_dec(&net->ct.labels_used);
 #endif
+#endif
 
 	write_unlock(&n->ndpi_busy);
-
-	pr_info("%s:%s flush flow_new %d elements\n",__func__,n->ns_name,(int)ndpi_p_c_newflow);
-	while(delete_unconfirmed_flows(n,1) > 0) {
-		counter++;
-		if(counter > 1)
-			pr_info("%s: attempt %d\n",__func__,counter);
-		msleep_interruptible(1);
-	}
-	pr_info("%s:%s flush %d flows, %d for removing\n",__func__,
-			n->ns_name,(int)atomic_read(&n->acc_work),(int)atomic_read(&n->acc_rem));
 
 #if   LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
 	struct nf_ct_iter_data iter_data = {
@@ -3010,20 +2853,14 @@ static void __net_exit ndpi_net_exit(struct net *net)
 #else /* < 3.12 */
 	nf_ct_iterate_cleanup(net, ndpi_cleanup_flow, n);
 #endif
-	pr_info("%s:%s delete %d flows, %d for removing\n",__func__,
-			n->ns_name,(int)atomic_read(&n->acc_work),(int)atomic_read(&n->acc_rem));
-	if(ndpi_enable_flow) {
-		counter = 0;
-		if(long_list_current(&n->flow_dump))
-			nflow_proc_end(n);
-		while(ndpi_delete_acct(n,3) == -1) {
-			counter++;
-			if(counter > 1)
-				pr_info("%s: attempt %d\n",__func__,counter);
-			msleep_interruptible(1);
-		}
-	}
 
+	pr_info("%s:%s flush flows\n",__func__,n->ns_name);
+	if(ndpi_enable_flow) {
+		while(ndpi_delete_acct(n,3) == -1)
+			msleep_interruptible(1);
+	}
+	if(n->flow_dump.counter)
+		pr_info("%s: BUG! flow_dump long_list not empty (%d)\n",__func__,n->flow_dump.counter);
 	long_list_free(&n->flow_dump);
 	str_hosts_done(n->hosts);
 	kfree(n->str_buf);
@@ -3069,7 +2906,6 @@ static void __net_exit ndpi_net_exit(struct net *net)
 #endif
 		PROC_REMOVE(n->pde,net);
 	}
-	ndpi_nf_ct_event_onoff(net,0);
 }
 
 static int __net_init ndpi_net_init(struct net *net)
@@ -3084,12 +2920,9 @@ static int __net_init ndpi_net_init(struct net *net)
 
 	n->magic_ct = MAGIC_CT + net_ns_id;
 
-	ndpi_nf_ct_event_onoff(net,1);
-
 	rwlock_init(&n->ndpi_busy);
 	atomic_set(&n->ndpi_ready,0);
 
-	INIT_LIST_HEAD(&n->flow_new);
 	long_list_init(&n->flow_dump);
 	spin_lock_init(&n->ipq_lock);
 	spin_lock_init(&n->w_buff_lock);
@@ -3325,7 +3158,7 @@ static int __net_init ndpi_net_init(struct net *net)
 		mod_timer(&n->gc, jiffies + HZ/2);
 #endif
 		n->acc_gc = jiffies;
-
+#ifndef NF_CT_CUSTOM
 		/* hack!!! */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0)
 		n->labels_word = ACCESS_ONCE(net->ct.label_words);
@@ -3334,6 +3167,7 @@ static int __net_init ndpi_net_init(struct net *net)
 		net->ct.labels_used++;
 #else
 		atomic_inc(&net->ct.labels_used);
+#endif
 #endif
 		if( ndpi_enable_flow &&
 		    nf_register_net_hooks(net, nf_nat_ipv4_ops,
@@ -3389,137 +3223,46 @@ static int __net_init ndpi_net_init(struct net *net)
 	return -ENOMEM;
 }
 
-static char *c_e_name[__IPCT_MAX] = {
-	"NEW", "REL", "DEL", "REPL", "ASSURE", "PINFO", "HELPER", "MARK", "SEQADJ", "SECMARK", "LABEL", "SYNPROXY"
+#if !defined(USE_LIVEPATCH) && !defined(USE_NF_CONNTRACK_DESTROY_HOOK)
+static struct nf_ct_ext_type ndpi_extend = {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,8,0)
+       .seq_print = seq_print_ndpi,
+#endif
+       .destroy   = nf_ndpi_free_flow,
+       .len    = sizeof(struct nf_ct_ext_labels),
+       .align  = __alignof__(uint32_t),
+       .id     = 0,
 };
-static int c_e_name_l[__IPCT_MAX] = {
-	3, 3, 3, 4, 6, 5, 6, 4, 6, 7, 5, 8
+#elif !defined(USE_NF_CONNTRACK_DESTROY_HOOK)
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5,17,0)
+/*  destroy_conntrack */
+#error "not implemented"
+#else
+/* nf_ct_destroy */
+#include "livepatch/v5-17.c"
+#endif
+
+static struct klp_func ndpi_funcs[] = {
+	{
+		.old_name = "nf_ct_destroy",
+		.new_func = ndpi_nf_ct_destroy,
+	}, { }
 };
 
-static char *event_name(unsigned int events,char *buf, size_t len) {
-	int i;
-	char *out = buf;
-	for(i=0; events && i <= IPCT_SYNPROXY; events >>=1, i++) {
-		if(!(events & 1)) continue;
-		if(len < c_e_name_l[i]+2) continue;
-		if(out != buf) *out++ = ',';
-		memcpy(out,c_e_name[i],c_e_name_l[i]);
-		out += c_e_name_l[i];
-	}
-	*out = '\0';
-	return buf;
-}
+static struct klp_object ndpi_objs[] = {
+	{
+		.name = "nf_conntrack",
+		.funcs = ndpi_funcs,
+	}, { }
+};
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-static int
-ndpi_conntrack_event(unsigned int events, const struct nf_ct_event *item) {
-#else
-static int
-ndpi_conntrack_event(unsigned int events, struct nf_ct_event *item) {
+static struct klp_patch ndpi_patch = {
+	.mod = THIS_MODULE,
+	.objs = ndpi_objs,
+};
+
 #endif
-        struct nf_ct_event_notifier __rcu *p;
-        struct net *net;
-        struct nf_conn *ct = item->ct;
-        struct ndpi_net *n;
-	struct nf_ct_ext_labels *ext_l;
-	struct nf_ct_ext_ndpi *ct_ndpi;
-	char e_name[40];
-	int event_del = (events & (1 << IPCT_DESTROY)) ? 1:0;
-	int event_new = (events & ((1 << IPCT_NEW) | (1 << IPCT_RELATED))) ? 1:0;
-
-        net = nf_ct_net(ct);
-        n = ndpi_pernet(net);
-
-	ext_l = nf_ct_ext_find_label(ct);
-	ct_ndpi = nf_ct_get_ext_ndpi(ext_l, n->magic_ct);
-	if(_DBG_TRACE_CT) {
-		char ct_buf[96];
-		pr_info("EVENT %s ct_ndpi %8p ct %8p %s\n",
-			event_name(events, e_name, sizeof(e_name)),
-			(void*)ct_ndpi, (void*)ct,
-			ct_info(ct,ct_buf,sizeof(ct_buf),IP_CT_DIR_ORIGINAL));
-	}
-	if(event_del) {
-	    if(ct_ndpi)
-		ct_ndpi_free_flow(n,ext_l,ct_ndpi,FLOW_FREE_EVENT,ct);
-	} else {
-	    if(ct_ndpi)
-		spin_unlock_bh(&ext_label_lock);
-	}
-        /* exec origin handler*/
-        rcu_read_lock();
-        p = rcu_dereference(n->nf_conntrack_event_cb_old);
-        if(p)
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-                p->ct_event(events,item);
-#else
-                p->fcn(events,item);
-#endif
-        rcu_read_unlock();
-
-	if(event_new && ct_ndpi) {
-		spin_lock_bh(&ct_ndpi->lock);
-		if(!list_deleted(&ct_ndpi->list)) {
-			spin_lock_bh(&flow_new_lock);
-			list_del(&ct_ndpi->list);
-			spin_unlock_bh(&flow_new_lock);
-			COUNTER_D(ndpi_p_c_newflow);
-			ct_ndpi->confirm = 1;
-		} else {
-			if(!ct_ndpi->confirm) {
-				pr_info("%s: BUG! list DELETED %8p\n",__func__,ct_ndpi);
-				print_ct_ndpi(ct_ndpi);
-			}  else  // delete before new(!)
-				COUNTER(ndpi_p_c_reord);
-		}
-		spin_unlock_bh(&ct_ndpi->lock);
-	}
-        return 0;
-}
-
-
-static void ndpi_nf_ct_event_onoff(struct net *net,int enable) {
-
-        struct nf_ct_event_notifier __rcu *p;
-        struct ndpi_net *n;
-                
-        n = ndpi_pernet(net);
-
-        if(enable) {
-                rcu_read_lock();
-                p = rcu_dereference(net->ct.nf_conntrack_event_cb);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-                n->ctnl_notifier.exp_event = p->exp_event;
-                n->ctnl_notifier.ct_event = ndpi_conntrack_event;
-#else
-                n->ctnl_notifier.fcn = ndpi_conntrack_event;
-#endif
-                n->sysctl_events = net->ct.sysctl_events;
-                rcu_assign_pointer(n->nf_conntrack_event_cb_old,p);
-                net->ct.sysctl_events = 1;
-                rcu_read_unlock();
-                rcu_assign_pointer(net->ct.nf_conntrack_event_cb,&n->ctnl_notifier);
-                synchronize_rcu();
-                pr_err("Enable events for ns %s\n",n->ns_name);
-        } else {
-                rcu_read_lock();
-                p = rcu_dereference(n->nf_conntrack_event_cb_old);
-                // FIXME net->ct.nf_conntrack_event_cb must be pointer to n->ctnl_notifier
-                rcu_assign_pointer(net->ct.nf_conntrack_event_cb,p);
-                rcu_assign_pointer(n->nf_conntrack_event_cb_old,NULL);
-                net->ct.sysctl_events = n->sysctl_events;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
-                n->ctnl_notifier.exp_event = NULL;
-                n->ctnl_notifier.ct_event = NULL;
-#else
-                n->ctnl_notifier.fcn = NULL;
-#endif
-                rcu_read_unlock();
-                synchronize_rcu();
-                pr_err("Disable events for ns %s\n",n->ns_name);
-        }
-}
-
 
 static struct pernet_operations ndpi_net_ops = {
         .init   = ndpi_net_init,
@@ -3549,18 +3292,6 @@ static void ndpi_conf_magic_ct(void) {
 	pr_info("xt_ndpi: Current MAGIC_CT value is %d\n", MAGIC_CT);
 }
 
-static int get_nf_conntrack_netlink(void) {
-	struct list_head *mod_list = &(THIS_MODULE->list);
-	struct module *mod;
-	list_for_each_entry(mod, mod_list, list) {
-		if(nfnl_mod) continue;
-		if (mod->state == MODULE_STATE_UNFORMED) continue;
-		if(!mod->name[0]) continue;
-		if(!strcmp(mod->name,"nf_conntrack_netlink"))
-			nfnl_mod = mod;
-	}
-	return nfnl_mod != NULL;
-}
 
 static int __init ndpi_mt_init(void)
 {
@@ -3593,16 +3324,29 @@ static int __init ndpi_mt_init(void)
 		return -EOPNOTSUPP;
 	}
 #endif
-	if(request_module("nf_conntrack_netlink") < 0) {
-		pr_err("xt_ndpi: nf_conntrack_netlink required!\n");
-		return -EOPNOTSUPP;
+#ifdef NF_CT_CUSTOM
+	ret = nf_ct_extend_custom_register(&ndpi_extend,0x4e445049); /* "NDPI" in hex */
+	if(ret < 0) {
+		pr_err("xt_ndpi: can't nf_ct_extend_register.\n");
+		return -EBUSY;
 	}
-
-	if(!get_nf_conntrack_netlink()) {
-		pr_err("xt_ndpi: nf_conntrack_netlink not loaded!\n");
-		return -EOPNOTSUPP;
-	}
+	nf_ct_ext_id_ndpi = ndpi_extend.id;
+#elif defined(USE_NF_CONNTRACK_DESTROY_HOOK)
 	nf_ct_ext_id_ndpi = NF_CT_EXT_LABELS;
+	register_nf_ct_destroy_hook(&nf_ndpi_free_flow);
+#else
+#ifdef USE_LIVEPATCH
+	nf_ct_ext_id_ndpi = NF_CT_EXT_LABELS;
+#else
+	ndpi_extend.id = nf_ct_ext_id_ndpi = NF_CT_EXT_LABELS;
+	nf_ct_extend_unregister(&ndpi_extend);
+	ret = nf_ct_extend_register(&ndpi_extend);
+	if(ret < 0) {
+		pr_err("xt_ndpi: can't nf_ct_extend_register.\n");
+		return -EBUSY;
+	}
+#endif
+#endif
 
 	ret = register_pernet_subsys(&ndpi_net_ops);
 	if (ret < 0) {
@@ -3674,7 +3418,11 @@ static int __init ndpi_mt_init(void)
 		"   flow_tcp_struct=%zu flow_udp_struct=%zu int_one_line_struct=%zu\n"
 		" ndpi_ip_addr_t=%zu ndpi_protocol=%zu nf_ct_ext_ndpi=%zu\n"
 		" flow_info=%zu spinlock_t=%zu "
+#ifndef NF_CT_CUSTOM
 		" NF_LABEL_ID %d\n",
+#else
+		" NF_EXT_ID %d\n",
+#endif
 		NDPI_GIT_RELEASE,
 		bt_hash_size, bt_hash_size ? bt_hash_tmo : 0, bt_log_size,
 		ndpi_size_hash_ip4p_node,
@@ -3689,11 +3437,12 @@ static int __init ndpi_mt_init(void)
 		sizeof(spinlock_t), nf_ct_ext_id_ndpi);
 	pr_info("xt_ndpi: MAX_PROTOCOLS %d\n", NDPI_MAX_NUM_STATIC_BITMAP);
 	pr_info("xt_ndpi: flow accounting %s\n",ndpi_enable_flow ? "ON":"OFF");
-
-	// disable unload nf_conntrack_netlink
-	__module_get(nfnl_mod);
-	set_nf_ct_hook_destroy();
+#ifdef USE_LIVEPATCH
+	rcu_assign_pointer(nf_conntrack_destroy_cb,nf_ndpi_free_flow);
+	return klp_enable_patch(&ndpi_patch);
+#else
 	return 0;
+#endif
 
 free_flow:
        	kmem_cache_destroy (osdpi_flow_cache);
@@ -3706,6 +3455,12 @@ unreg_match:
 unreg_pernet:
 	unregister_pernet_subsys(&ndpi_net_ops);
 unreg_ext:
+#if !defined(USE_LIVEPATCH) && !defined(USE_NF_CONNTRACK_DESTROY_HOOK)
+	nf_ct_extend_unregister(&ndpi_extend);
+#endif
+#if defined(USE_NF_CONNTRACK_DESTROY_HOOK)
+	unregister_nf_ct_destroy_hook();
+#endif
        	return ret;
 }
 
@@ -3715,8 +3470,13 @@ static void __exit ndpi_mt_exit(void)
 	xt_unregister_target(&ndpi_tg_reg);
 	xt_unregister_match(&ndpi_mt_reg);
 	unregister_pernet_subsys(&ndpi_net_ops);
-	if(nfnl_mod) module_put(nfnl_mod);
-	unset_nf_ct_hook_destroy();
+#if !defined(USE_LIVEPATCH) && !defined(USE_NF_CONNTRACK_DESTROY_HOOK)
+	nf_ct_extend_unregister(&ndpi_extend);
+#elif defined(USE_NF_CONNTRACK_DESTROY_HOOK)
+	unregister_nf_ct_destroy_hook();
+#else
+	rcu_assign_pointer(nf_conntrack_destroy_cb,NULL);
+#endif
         kmem_cache_destroy (bt_port_cache);
         kmem_cache_destroy (osdpi_flow_cache);
         kmem_cache_destroy (ct_info_cache);
@@ -3725,4 +3485,6 @@ static void __exit ndpi_mt_exit(void)
 
 module_init(ndpi_mt_init);
 module_exit(ndpi_mt_exit);
-
+#ifdef USE_LIVEPATCH
+MODULE_INFO(livepatch, "Y");
+#endif

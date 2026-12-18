@@ -12,6 +12,7 @@
 #include "ndpi_flow_info.h" // for sizeof(struct flow_data)
 #include "ndpi_static_bitmap.h" 
 #include "ndpi_long_list.h"
+#include <net/netfilter/nf_conntrack_tuple.h>
 
 typedef struct ndpi_detection_module_struct ndpi_mod_str_t;
 
@@ -95,10 +96,6 @@ struct ndpi_net {
 	spinlock_t	ipq_lock;	/* for proto & patricia tree */
 	spinlock_t      w_buff_lock;
 
-	struct nf_ct_event_notifier __rcu *nf_conntrack_event_cb_old;
-	struct nf_ct_event_notifier     ctnl_notifier;
-	u8				sysctl_events;
-
 	struct write_proc_cmd *w_buff[W_BUF_LAST];
 
 	struct list_head        flow_new;	// for created flows
@@ -146,20 +143,24 @@ struct ndpi_net {
 	u_int8_t debug_level[NDPI_MAX_NUM_STATIC_BITMAP+1]; /* if defined NDPI_ENABLE_DEBUG_MESSAGES */
 };
 
-// 112 bytes with ipv6, 88 bytes without ipv6
+// 120 bytes
 struct flow_info {
 	/* 0 - in, 1 - out, 2 - last in, 3 - last out */
 	uint64_t		b[4]; // 32
 	uint32_t		p[4]; // 16
 	uint32_t		time_start,time_end; // 8
 	uint32_t		ip_snat,ip_dnat; // 8
-
-	union nf_inet_addr	ip_s,ip_d;   // 32/8
-	uint16_t		sport,dport,sport_nat,dport_nat; // 8
+	struct nf_conntrack_tuple tuple;         // 40
+	//union nf_inet_addr	ip_s,ip_d;       // 32/8
+	//uint16_t		sport,dport,
+	uint16_t		sport_nat,dport_nat; // 8
 	uint16_t		ifidx,ofidx; // 4
 	uint32_t		connmark;    // 4 bytes
 };
-
+#define tuple_ip_s tuple.src.u3
+#define tuple_ip_d tuple.dst.u3
+#define tuple_sport tuple.src.u.tcp.port
+#define tuple_dport tuple.dst.u.tcp.port
 
 #define f_flow_info	0
 #define f_for_delete	1
@@ -218,7 +219,6 @@ static inline int test_bit_simple(int num,uint16_t *sword) {
 
 struct nf_ct_ext_ndpi {
 	struct flow_info	flinfo;		// 112 bytes
-	struct list_head	list;		// 8/16 128
 
 	uint64_t		risk;		//   8 risk bitmap
 	struct ndpi_flow_struct	*flow;		// 4/8
@@ -235,7 +235,8 @@ struct nf_ct_ext_ndpi {
 				tlsfp;		// 2
 	uint8_t			l4_proto,	// 1
 				confidence,	// 1
-				confirm:1,unconfirm:1;	// 1
+				confirmed;	// 1 nfc event conirmed
+						// offset+1 in flow_opt
 
 } __attribute__((__aligned__(__SIZEOF_LONG__ * 2)));
 

@@ -44,7 +44,8 @@ static void ndpi_int_l2tp_dissect_attrs(struct ndpi_flow_struct * const flow,
                                         u_int32_t const payload_len)
 {
   uint8_t attrs_found = 0;
-  for (u_int32_t i = 0; i < payload_len && attrs_found < MAX_ATTR_DISSECT;)
+  u_int32_t i;
+  for (i = 0; i < payload_len && attrs_found < MAX_ATTR_DISSECT;)
   {
     if (i + MIN_ATTR_SIZE > payload_len) {
       break;
