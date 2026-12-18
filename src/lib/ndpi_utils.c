@@ -1692,6 +1692,16 @@ void ndpi_ssh_serialize_csv(ndpi_serializer *serializer,
 /* NOTE: serializer must have been already initialized */
 /* ********************************** */
 
+static void ftp_mail2json(ndpi_serializer *serializer,
+                          struct ndpi_flow_struct *flow,
+                          const char *block_name) {
+  ndpi_serialize_start_of_block(serializer, block_name);
+  ndpi_serialize_string_string(serializer,  "user", flow->metadata.l4.tcp.ftp_imap_pop_smtp.username);
+  ndpi_serialize_string_string(serializer,  "password", flow->metadata.l4.tcp.ftp_imap_pop_smtp.password);
+  ndpi_serialize_string_uint32(serializer,  "auth_failed", flow->metadata.l4.tcp.ftp_imap_pop_smtp.auth_failed);
+  ndpi_serialize_end_of_block(serializer);
+}
+
 int ndpi_dpi2json(struct ndpi_detection_module_struct *ndpi_struct,
 		  struct ndpi_flow_struct *flow,
 		  ndpi_protocol l7_protocol,
@@ -1933,38 +1943,19 @@ int ndpi_dpi2json(struct ndpi_detection_module_struct *ndpi_struct,
     break;
 
   case NDPI_PROTOCOL_MAIL_IMAP:
-    ndpi_serialize_start_of_block(serializer, "imap");
-    ndpi_serialize_string_string(serializer,  "user", flow->metadata.l4.tcp.ftp_imap_pop_smtp.username);
-    ndpi_serialize_string_string(serializer,  "password", flow->metadata.l4.tcp.ftp_imap_pop_smtp.password);
-    ndpi_serialize_string_uint32(serializer, "auth_failed",
-                                 flow->metadata.l4.tcp.ftp_imap_pop_smtp.auth_failed);
-    ndpi_serialize_end_of_block(serializer);
+    ftp_mail2json(serializer, flow, "imap");
     break;
 
   case NDPI_PROTOCOL_MAIL_POP:
-    ndpi_serialize_start_of_block(serializer, "pop");
-    ndpi_serialize_string_string(serializer,  "user", flow->metadata.l4.tcp.ftp_imap_pop_smtp.username);
-    ndpi_serialize_string_string(serializer,  "password", flow->metadata.l4.tcp.ftp_imap_pop_smtp.password);
-    ndpi_serialize_string_uint32(serializer, "auth_failed",
-                                 flow->metadata.l4.tcp.ftp_imap_pop_smtp.auth_failed);
-    ndpi_serialize_end_of_block(serializer);
+    ftp_mail2json(serializer, flow, "pop");
     break;
 
   case NDPI_PROTOCOL_MAIL_SMTP:
-    ndpi_serialize_start_of_block(serializer, "smtp");
-    ndpi_serialize_string_string(serializer,  "user", flow->metadata.l4.tcp.ftp_imap_pop_smtp.username);
-    ndpi_serialize_string_string(serializer,  "password", flow->metadata.l4.tcp.ftp_imap_pop_smtp.password);
-    ndpi_serialize_string_uint32(serializer, "auth_failed",
-                                 flow->metadata.l4.tcp.ftp_imap_pop_smtp.auth_failed);
-    ndpi_serialize_end_of_block(serializer);
+    ftp_mail2json(serializer, flow, "smtp");
     break;
 
   case NDPI_PROTOCOL_FTP_CONTROL:
-    ndpi_serialize_start_of_block(serializer, "ftp");
-    ndpi_serialize_string_string(serializer,  "user", flow->metadata.l4.tcp.ftp_imap_pop_smtp.username);
-    ndpi_serialize_string_string(serializer,  "password", flow->metadata.l4.tcp.ftp_imap_pop_smtp.password);
-    ndpi_serialize_string_uint32(serializer,  "auth_failed", flow->metadata.l4.tcp.ftp_imap_pop_smtp.auth_failed);
-    ndpi_serialize_end_of_block(serializer);
+    ftp_mail2json(serializer, flow, "ftp");
     break;
 
   case NDPI_PROTOCOL_MIKROTIK:
@@ -2162,6 +2153,16 @@ int ndpi_dpi2json(struct ndpi_detection_module_struct *ndpi_struct,
     break;
 
   case NDPI_PROTOCOL_TLS:
+    /* Opportunistic TLS (i.e. SMTP.TLS.SMTPS): metadata of the plain protocol, too */
+    if(ndpi_stack_contains(&flow->core.protocol_stack, NDPI_PROTOCOL_MAIL_SMTP))
+      ftp_mail2json(serializer, flow, "smtp");
+    else if(ndpi_stack_contains(&flow->core.protocol_stack, NDPI_PROTOCOL_MAIL_IMAP))
+      ftp_mail2json(serializer, flow, "imap");
+    else if(ndpi_stack_contains(&flow->core.protocol_stack, NDPI_PROTOCOL_MAIL_POP))
+      ftp_mail2json(serializer, flow, "pop");
+    else if(ndpi_stack_contains(&flow->core.protocol_stack, NDPI_PROTOCOL_FTP_CONTROL))
+      ftp_mail2json(serializer, flow, "ftp");
+
     ndpi_tls2json(ndpi_struct, serializer, flow);
     break;
 
@@ -5402,31 +5403,15 @@ bool ndpi_check_is_numeric_ip(char *host) {
 static u_int16_t ndpi_tls_refine_master_protocol(struct ndpi_detection_module_struct *ndpi_struct,
 						 struct ndpi_flow_struct *flow) {
   struct ndpi_packet_struct *packet = ndpi_get_packet_struct(ndpi_struct);
-  u_int32_t protocol;
 
-  if(packet->tcp != NULL) {
-    /*
-      In case of TLS there are probably sub-protocols
-      such as IMAPS that can be otherwise detected
-    */
-    u_int16_t sport = ntohs(packet->tcp->source);
-    u_int16_t dport = ntohs(packet->tcp->dest);
+  /*
+    Note that mail/ftp protocols over TLS (i.e. SMTPS/IMAPS/POPS/FTPS)
+    are classified as TLS.<proto>: TLS is always the master protocol
+  */
+  if(packet->tcp != NULL && !flow->metadata.stun.maybe_dtls)
+    return NDPI_PROTOCOL_TLS;
 
-    if(flow->metadata.stun.maybe_dtls)
-      protocol = NDPI_PROTOCOL_DTLS;
-    else if((sport == 465) || (dport == 465) || (sport == 587) || (dport == 587))
-      protocol = NDPI_PROTOCOL_MAIL_SMTPS;
-    else if((sport == 993) || (dport == 993) || (flow->metadata.l4.tcp.mail_imap_starttls))
-      protocol = NDPI_PROTOCOL_MAIL_IMAPS;
-    else if((sport == 995) || (dport == 995))
-      protocol = NDPI_PROTOCOL_MAIL_POPS;
-    else
-      protocol = NDPI_PROTOCOL_TLS;
-  } else {
-      protocol = NDPI_PROTOCOL_DTLS;
-  }
-
-  return protocol;
+  return NDPI_PROTOCOL_DTLS;
 }
 
 /* **************************************** */
@@ -6444,20 +6429,26 @@ const char *ndpi_ikev2_dh_name(u_int16_t id) {
     case 24: return "MODP_2048_256";
     case 25: return "ECP_192";
     case 26: return "ECP_224";
+    case 27: return "BRAINPOOL_P224";
     case 28: return "BRAINPOOL_P256";
     case 29: return "BRAINPOOL_P384";
     case 30: return "BRAINPOOL_P512";
     case 31: return "CURVE25519";
     case 32: return "CURVE448";
+    case 33: return "GOST3410_2012_256";
+    case 34: return "GOST3410_2012_512";
+    case 35: return "ML_KEM_512";
+    case 36: return "ML_KEM_768";
+    case 37: return "ML_KEM_1024";
     default: return "UNKNOWN";
   }
 }
 
 /* ****************************************** */
 
-gcry_error_t hkdf_expand(int hashalgo, const uint8_t *prk, uint32_t prk_len,
-                         const uint8_t *info, uint32_t info_len,
-                         uint8_t *out, uint32_t out_len)
+gcry_error_t ndpi_hkdf_expand(int hashalgo, const uint8_t *prk, uint32_t prk_len,
+                              const uint8_t *info, uint32_t info_len,
+                              uint8_t *out, uint32_t out_len)
 {
   /* Current maximum hash output size: 48 bytes for SHA-384. */
   uint8_t lastoutput[48];
@@ -6503,8 +6494,8 @@ gcry_error_t hkdf_expand(int hashalgo, const uint8_t *prk, uint32_t prk_len,
  * Caller MUST ensure that 'prk' is large enough to store the digest from hash
  * algorithm 'hashalgo' (e.g. 32 bytes for SHA-256).
  */
-gcry_error_t hkdf_extract(int hashalgo, const uint8_t *salt, size_t salt_len,
-                          const uint8_t *ikm, size_t ikm_len, uint8_t *prk)
+gcry_error_t ndpi_hkdf_extract(int hashalgo, const uint8_t *salt, size_t salt_len,
+                               const uint8_t *ikm, size_t ikm_len, uint8_t *prk)
 {
   /* PRK = HMAC-Hash(salt, IKM) where salt is key, and IKM is input. */
 
@@ -6529,8 +6520,8 @@ gcry_error_t hkdf_extract(int hashalgo, const uint8_t *salt, size_t salt_len,
 /*
  * Computes HKDF-Expand-Label(Secret, Label, Hash(context_value), Length) with "tls13 " as label prefix
  */
-int hkdf_expand_label(int hashalgo, uint8_t *secret, uint32_t secret_len,
-                      const char *label, uint8_t *out, uint32_t out_len)
+int ndpi_hkdf_expand_label(int hashalgo, uint8_t *secret, uint32_t secret_len,
+                           const char *label, uint8_t *out, uint32_t out_len)
 {
   /* RFC 8446 Section 7.1:
    * HKDF-Expand-Label(Secret, Label, Context, Length) =
@@ -6575,7 +6566,7 @@ int hkdf_expand_label(int hashalgo, uint8_t *secret, uint32_t secret_len,
   memcpy(&info_data[info_len], &context_length, 1);
   info_len += 1;
 
-  err = hkdf_expand(hashalgo, secret, secret_len, info_data, info_len, out, out_len);
+  err = ndpi_hkdf_expand(hashalgo, secret, secret_len, info_data, info_len, out, out_len);
   ndpi_free(info_data);
 
   if(err) {
