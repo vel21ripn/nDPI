@@ -420,6 +420,14 @@ static int tlsf_cmp_u16(const void *a, const void *b) {
 
   return((x > y) - (x < y));
 }
+#ifdef __KERNEL__
+static void tlsf_swpfunc_u16(void * a, void * b, int size) {
+        u_int16_t t = xchg((u_int16_t*)a,*(u_int16_t*)b);
+	//*(u_int16_t*)a = *(u_int16_t*)b;
+        *(u_int16_t*)b = t;
+}     
+#endif  
+
 
 static void tlsf_put16(u_int8_t *b, u_int *n, u_int16_t v) {
   if(*n + 2 > TLSF_BUF_LEN)
@@ -445,8 +453,11 @@ static void tlsf_put_types(u_int8_t *b, u_int *n, const u_int16_t *types, u_int1
   for(i=0; (i<num) && (i<MAX_NUM_JA); i++)
     if(!ndpi_is_grease_value(types[i]) && (tlsf_tier(types[i]) == tier))
       tmp[k++] = types[i];
-
+#ifndef __KERNEL__
   qsort(tmp, k, sizeof(tmp[0]), tlsf_cmp_u16);
+#else
+  sort(tmp, k, sizeof(tmp[0]), tlsf_cmp_u16, tlsf_swpfunc_u16);
+#endif
   tlsf_put_list(b, n, tmp, k);
 }
 
@@ -526,7 +537,11 @@ void ndpi_compute_tlsf_server(const ndpi_tls_server_info *s, char *out, u_int ou
   for(i=0; (i<s->num_tls_extensions) && (i<MAX_NUM_JA); i++)
     tmp[k++] = s->tls_extension[i];
 
+#ifndef __KERNEL__
   qsort(tmp, k, sizeof(tmp[0]), tlsf_cmp_u16);
+#else
+  sort(tmp, k, sizeof(tmp[0]), tlsf_cmp_u16, tlsf_swpfunc_u16);
+#endif
   for(i=0; i<k; i++)
     tlsf_put16(b, &n, tmp[i]);
 

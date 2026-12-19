@@ -2050,8 +2050,6 @@ extern "C" {
   u_int32_t ndpi_hash_string(const char *str);
   u_int32_t ndpi_rev_hash_string(const char *str);
   u_int32_t ndpi_hash_string_len(const char *str, u_int len);
-  u_int32_t ndpi_murmur_hash(const char *str, u_int str_len);
-  u_int32_t ndpi_murmur_hash_seed(const char *str, u_int str_len, u_int seed);
 
   /* ******************************* */
 
@@ -2066,7 +2064,7 @@ extern "C" {
   void ndpi_des_reset(struct ndpi_des_struct *des);
 
   /* ******************************* */
-#ifndef __KERNEL__
+
   /**
    * Create and fit a new Isolation Forest. This creates the model
    * of the data we're modelling across all the features.
@@ -2096,7 +2094,7 @@ extern "C" {
   double ndpi_iforest_score(void *_forest, double *sample);
 
   /* ******************************* */
-#endif
+
   ndpi_anomaly_model* ndpi_alloc_anomaly_model(u_int16_t n_features);
   void ndpi_free_anomaly_model(ndpi_anomaly_model *m);
   bool ndpi_train_anomaly_model(ndpi_anomaly_model *m, double *training_data);
@@ -2127,6 +2125,9 @@ extern "C" {
                             ndpi_confidence_t confidence,
                             ndpi_protocol l7_protocol);
 #endif /* KERNEL */
+  u_int32_t ndpi_murmur_hash(const char *str, u_int str_len);
+  u_int32_t ndpi_murmur_hash_seed(const char *str, u_int str_len, u_int seed);
+
   ndpi_risk_enum ndpi_validate_url(struct ndpi_detection_module_struct *ndpi_str,
 				   struct ndpi_flow_struct *flow, char *url);
 

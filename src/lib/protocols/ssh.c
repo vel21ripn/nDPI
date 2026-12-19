@@ -654,7 +654,7 @@ static void ndpi_ssh_zap_cr(char *str, int len) {
 */
 static int ssh_reassemble_kexinit(struct ndpi_detection_module_struct *ndpi_struct,
 				  struct ndpi_flow_struct *flow) {
-  struct ndpi_packet_struct *packet = &ndpi_struct->packet;
+  struct ndpi_packet_struct *packet = ndpi_get_packet_struct(ndpi_struct);
   u_int32_t expected;
 
   if(flow->metadata.protos.ssh.kexinit_buf) {

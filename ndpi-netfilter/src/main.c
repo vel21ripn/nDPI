@@ -2971,8 +2971,6 @@ static int __net_init ndpi_net_init(struct net *net)
                 return -ENOMEM;
 	}
 	n->ndpi_struct->cfg.direction_detect_enabled = 0;
-	n->ndpi_struct->cfg.stun_cache_num_entries = ndpi_stun_cache_enable ? 1024:0;
-	n->ndpi_struct->cfg.ookla_cache_num_entries = 0;
 	ndpi_bitmask_reset(&n->ndpi_struct->cfg.flowrisk_info_bitmask);
 	n->ndpi_struct->user_data = n;
 	for (i = 0; i < NDPI_MAX_NUM_STATIC_BITMAP; i++) {

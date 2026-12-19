@@ -166,7 +166,7 @@ static void tls_check_hostname_without_subclassification(struct ndpi_detection_m
 /* Implicit TLS: mail/ftp protocols identified by their well-known ports */
 static int tls_set_mail_or_ftp_by_port(struct ndpi_detection_module_struct *ndpi_struct,
                                        struct ndpi_flow_struct *flow) {
-  struct ndpi_packet_struct *packet = &ndpi_struct->packet;
+  struct ndpi_packet_struct *packet = ndpi_get_packet_struct(ndpi_struct);
   u_int16_t sport, dport, proto;
 
   if(packet->tcp == NULL ||
@@ -2463,8 +2463,8 @@ static void checkExtensions(struct ndpi_detection_module_struct *ndpi_struct,
 static int u_int16_t_cmpfunc(const void * a, const void * b) { return(*(u_int16_t*)a - *(u_int16_t*)b); }
 #ifdef __KERNEL__
 static void u_int16_t_swpfunc(void * a, void * b, int size) {
-	u_int16_t t = *(u_int16_t*)a;
-	*(u_int16_t*)a = *(u_int16_t*)b;
+	u_int16_t t = xchg((u_int16_t*)a,*(u_int16_t*)b);
+	// *(u_int16_t*)a = *(u_int16_t*)b;
 	*(u_int16_t*)b = t;
 }
 #endif
